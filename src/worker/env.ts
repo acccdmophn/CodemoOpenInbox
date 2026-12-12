@@ -13,6 +13,13 @@ export interface Env {
   MAILJET_API_BASE?: string;
   GITHUB_API_BASE?: string;
   WORKER_NAME?: string;
+  // Optional federation with the Codemo Portal. The public key is safe to deploy with the Worker.
+  PORTAL_SSO_PUBLIC_KEY?: string;
+  PORTAL_SSO_ISSUER?: string;
+  PORTAL_SSO_AUDIENCE?: string;
+  PORTAL_ORIGIN?: string;
+  PORTAL_INTROSPECTION_URL?: string;
+  PORTAL_INTROSPECTION_SECRET?: string;
 }
 
 declare global {

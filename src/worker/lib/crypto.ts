@@ -122,3 +122,64 @@ export async function hmacSha256(key: Uint8Array | string, data: string | Uint8A
   );
   return new Uint8Array(await crypto.subtle.sign('HMAC', k, typeof data === 'string' ? encoder.encode(data) : data));
 }
+
+export interface PortalAssertion {
+  iss: string;
+  aud: string | string[];
+  sub: string;
+  iat: number;
+  exp: number;
+  jti: string;
+  scope: string;
+  email: string;
+  name: string;
+}
+
+function pemBytes(pem: string): Uint8Array {
+  const normalized = pem.trim().replace(/^"|"$/g, '').replace(/\\n/g, '\n');
+  const body = normalized.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
+  const binary = atob(body);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+function decodeJsonSegment(segment: string): Record<string, unknown> {
+  const bytes = fromBase64Url(segment);
+  const value: unknown = JSON.parse(decoder.decode(bytes));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid assertion payload.');
+  return value as Record<string, unknown>;
+}
+
+// Verify a compact ES256 JWS using WebCrypto, which is available in Workers. The verifier is
+// intentionally strict: no algorithm negotiation, key URLs, critical extensions, or unverified
+// authorization claims are accepted.
+export async function verifyPortalAssertion(env: Env, token: string, expectedScope = 'openinbox:login'): Promise<PortalAssertion> {
+  if (!env.PORTAL_SSO_PUBLIC_KEY || !env.PORTAL_SSO_ISSUER || !env.PORTAL_SSO_AUDIENCE) {
+    throw new Error('Portal sign-in is not configured.');
+  }
+  if (token.length > 8192) throw new Error('Invalid assertion.');
+  const parts = token.split('.');
+  if (parts.length !== 3) throw new Error('Invalid assertion.');
+  const [encodedHeader, encodedPayload, encodedSignature] = parts;
+  const header = decodeJsonSegment(encodedHeader);
+  if (header.alg !== 'ES256' || header.typ !== 'JWT' || header.crit !== undefined || header.jku !== undefined || header.x5u !== undefined) {
+    throw new Error('Invalid assertion header.');
+  }
+  const key = await crypto.subtle.importKey('spki', pemBytes(env.PORTAL_SSO_PUBLIC_KEY), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const valid = await crypto.subtle.verify(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    key,
+    fromBase64Url(encodedSignature),
+    encoder.encode(`${encodedHeader}.${encodedPayload}`),
+  );
+  if (!valid) throw new Error('Invalid assertion signature.');
+
+  const p = decodeJsonSegment(encodedPayload);
+  const now = Math.floor(Date.now() / 1000);
+  const audience = Array.isArray(p.aud) ? p.aud : [p.aud];
+  if (p.iss !== env.PORTAL_SSO_ISSUER || !audience.includes(env.PORTAL_SSO_AUDIENCE)) throw new Error('Invalid assertion issuer or audience.');
+  if (typeof p.iat !== 'number' || typeof p.exp !== 'number' || p.iat > now + 30 || p.exp <= now || p.exp - p.iat > 60) throw new Error('Expired or invalid assertion.');
+  if (typeof p.sub !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.sub)) throw new Error('Invalid assertion subject.');
+  if (typeof p.jti !== 'string' || !/^[A-Za-z0-9_-]{20,100}$/.test(p.jti)) throw new Error('Invalid assertion identifier.');
+  if (p.scope !== expectedScope || typeof p.email !== 'string' || p.email.length > 320 || typeof p.name !== 'string' || p.name.length > 120) throw new Error('Invalid assertion claims.');
+  return p as unknown as PortalAssertion;
+}

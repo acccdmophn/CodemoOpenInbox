@@ -20,6 +20,7 @@ import { compose } from './routes/compose';
 import { admin } from './routes/admin';
 import { webhooks } from './routes/webhooks';
 import { bimi } from './routes/bimi';
+import { portal } from './routes/portal';
 
 export const app = new Hono<AppBindings>().basePath('/api');
 
@@ -88,6 +89,9 @@ app.route('/setup', setup);
 app.route('/auth', auth);
 app.route('/webhooks', webhooks);
 app.route('/bimi', bimi);
+// The external Portal bridge verifies signed, narrowly scoped assertions itself. It is mounted
+// before the ordinary OpenInbox cookie-session gate and does not expose the native admin API.
+app.route('/portal', portal);
 
 // A forced password change still allows changing the password (and reading the session).
 app.use('/account/*', async (c, next) => {

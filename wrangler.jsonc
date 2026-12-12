@@ -18,6 +18,7 @@
     {
       "binding": "DB",
       "database_name": "openinbox",
+      "database_id": "d321d84c-22ce-44f1-bc1b-7e05ca7dddf5",
       "migrations_dir": "src/worker/db/migrations"
     }
   ],
@@ -28,7 +29,8 @@
     "crons": ["* * * * *", "17 3 * * *"]
   },
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "traces": { "enabled": true }
   },
   "upload_source_maps": true
 }

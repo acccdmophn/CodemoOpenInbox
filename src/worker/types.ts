@@ -10,6 +10,8 @@ export interface SessionUser {
   mustChangePassword: boolean;
   totpEnabled: boolean;
   preferences: Record<string, unknown>;
+  authSource?: 'local' | 'portal';
+  portalUserId?: string | null;
 }
 
 export interface SessionInfo {

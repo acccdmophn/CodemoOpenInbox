@@ -5,7 +5,7 @@ import { body } from '../lib/validate';
 import { loginSchema, recoverSchema, totpSchema } from '../../shared/schemas';
 import { isSetupComplete, loadSettings } from '../db/settings';
 import { first } from '../db/db';
-import { createSession, destroySession, ensureCsrfCookie } from '../auth/session';
+import { createSession, destroySession, ensureCsrfCookie, portalAccountAllowed } from '../auth/session';
 import { accountKey, assertNotLimited, clearFailures, clientIpKey, KEY_CHECK_PER_IP, knownLogin, limitedError, limitedFor, LOGIN_PER_ACCOUNT, LOGIN_PER_IP, recordFailure, rememberLogin } from '../auth/rate-limit';
 import { clientIp } from '../auth/middleware';
 import { DUMMY_HASH, verifyPassword } from '../lib/password';
@@ -15,6 +15,8 @@ import { HttpError, unauthorized } from '../lib/errors';
 import { parseJson } from '../lib/json';
 import { changePassword, invalidLogin, ownerUser, touchLogin, type UserRow } from '../services/users';
 import { audit } from '../services/audit';
+import { verifyPortalAssertion } from '../lib/crypto';
+import { consumePortalJti } from '../services/portalAuth';
 
 export const auth = new Hono<AppBindings>();
 
@@ -50,7 +52,7 @@ auth.post('/login', async (c) => {
     throw limitedError(accountWait);
   }
   const ok = await verifyPassword(password, user?.password_hash ?? DUMMY_HASH);
-  if (!user || !ok || user.status !== 'active') {
+  if (!user || user.auth_source === 'portal' || (!!c.env.PORTAL_SSO_PUBLIC_KEY && user.role !== 'owner') || !ok || user.status !== 'active') {
     await recordFailure(c.env.DB, clientIpKey('login', ip), LOGIN_PER_IP);
     await recordFailure(c.env.DB, accountKey('login', email), LOGIN_PER_ACCOUNT);
     if (user && ok && user.status !== 'active') throw new HttpError(403, 'disabled', 'This account is disabled. Ask an admin.');
@@ -65,6 +67,58 @@ auth.post('/login', async (c) => {
     await audit(c.env.DB, { userId: user.id, action: 'auth.login', ip });
   }
   return c.json({ ok: true, mfaRequired: mfa, mustChangePassword: !!user.must_change_password });
+});
+
+// Portal-to-OpenInbox SSO. The assertion is short-lived, single-use, and sent in a form POST
+// body so it never appears in browser history, query strings, or referrer headers. Accounts must
+// be provisioned by a Portal administrator before this endpoint will create a session.
+auth.post('/portal-sso', async (c) => {
+  const expectedOrigin = c.env.PORTAL_ORIGIN;
+  const origin = c.req.header('origin');
+  if (!expectedOrigin || !origin || new URL(expectedOrigin).origin !== origin) {
+    throw new HttpError(403, 'portal_origin', 'This sign-in request did not come from the Codemo Portal.');
+  }
+  if (!new URL(expectedOrigin).hostname.match(/^(localhost|127\.0\.0\.1)$/) && new URL(expectedOrigin).protocol !== 'https:') {
+    throw new HttpError(500, 'portal_origin_config', 'The configured Portal address must use HTTPS.');
+  }
+  if (!(c.req.header('content-type') ?? '').toLowerCase().startsWith('application/x-www-form-urlencoded')) {
+    throw new HttpError(415, 'invalid_content_type', 'Use the secure Portal sign-in form.');
+  }
+  const raw = await c.req.text();
+  if (raw.length > 8192) throw new HttpError(413, 'assertion_too_large', 'The sign-in request is too large.');
+  const form = new URLSearchParams(raw);
+  const token = form.get('assertion');
+  if (!token || [...form.keys()].some((key) => key !== 'assertion') || form.getAll('assertion').length !== 1) {
+    throw new HttpError(400, 'invalid_assertion', 'The Portal sign-in request is invalid.');
+  }
+  let assertion;
+  try {
+    assertion = await verifyPortalAssertion(c.env, token);
+  } catch {
+    throw new HttpError(401, 'invalid_assertion', 'The Portal sign-in request is expired or invalid. Return to the Portal and try again.');
+  }
+  const user = await first<UserRow>(c.env.DB, 'SELECT * FROM users WHERE portal_user_id = ? AND auth_source = \'portal\'', assertion.sub);
+  if (!user || user.status !== 'active' || user.role !== 'member' || user.email.toLowerCase() !== assertion.email.toLowerCase()) {
+    throw new HttpError(403, 'mail_access_unavailable', 'Your Codemo inbox access is not active. Ask a Portal administrator to check your account and mailbox assignment.');
+  }
+  if (!(await portalAccountAllowed(c, assertion.sub, true))) {
+    throw new HttpError(403, 'mail_access_unavailable', 'Your Portal inbox assignment is no longer active. Return to the Portal and ask an administrator to check access.');
+  }
+  const membership = await first<{ id: number }>(c.env.DB, 'SELECT mailbox_id AS id FROM mailbox_members WHERE user_id = ? LIMIT 1', user.id);
+  if (!membership) throw new HttpError(403, 'mailbox_unassigned', 'No inbox has been assigned to your account yet. Ask a Portal administrator for access.');
+
+  await consumePortalJti(c.env.DB, assertion.jti, assertion.exp);
+  const now = Date.now();
+  const absoluteExpiresAt = now + 12 * 60 * 60 * 1000;
+  await createSession(c, user.id, !!user.totp_enabled, absoluteExpiresAt);
+  if (!user.totp_enabled) {
+    await touchLogin(c.env.DB, user.id);
+    await rememberLogin(c.env.DB, user.id, clientIp(c));
+    await audit(c.env.DB, { userId: user.id, action: 'auth.portal_login', ip: clientIp(c) });
+  }
+  c.header('Referrer-Policy', 'no-referrer');
+  c.header('Cache-Control', 'no-store');
+  return c.redirect('/', 303);
 });
 
 auth.post('/2fa', async (c) => {

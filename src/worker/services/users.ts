@@ -28,6 +28,8 @@ export interface UserRow {
   preferences: string;
   created_at: number;
   last_login_at: number | null;
+  auth_source?: 'local' | 'portal';
+  portal_user_id?: string | null;
 }
 
 export async function getUser(db: D1Database, id: number): Promise<UserRow> {
@@ -138,6 +140,7 @@ export interface CreateUserInput {
 }
 
 export async function createUser(env: Env, actor: SessionUser, input: CreateUserInput, ip: string): Promise<{ id: number; email: string; password: string }> {
+  if (env.PORTAL_SSO_PUBLIC_KEY) throw forbidden('Member accounts are managed in the Codemo Portal while federation is enabled.');
   if (input.role === 'admin' && actor.role !== 'owner' && actor.role !== 'admin') throw forbidden();
   const password = input.password || generatePassword();
   assertPassword(password);
@@ -180,6 +183,7 @@ export async function updateUser(
   ip: string,
 ): Promise<void> {
   const u = await getUser(env.DB, id);
+  if (u.auth_source === 'portal') throw forbidden('Portal-managed accounts must be changed in the Codemo Portal.');
   if (u.role === 'owner' && (patch.role || patch.status === 'disabled')) throw forbidden('The owner cannot be demoted or disabled.');
   if (u.id === actor.id && patch.status === 'disabled') throw forbidden('You cannot disable yourself.');
   const email = patch.email?.trim().toLowerCase() ?? u.email;
@@ -203,6 +207,7 @@ export async function updateUser(
 
 export async function resetUserPassword(env: Env, actor: SessionUser, id: number, ip: string): Promise<string> {
   const u = await getUser(env.DB, id);
+  if (u.auth_source === 'portal') throw forbidden('Portal-managed passwords are not stored in OpenInbox.');
   if (u.role === 'owner' && actor.id !== u.id) throw forbidden('Only the owner can reset the owner password.');
   const password = generatePassword();
   await env.DB.batch([
@@ -224,6 +229,7 @@ export async function resetUserTotp(env: Env, actor: SessionUser, id: number, ip
 
 export async function deleteUser(env: Env, actor: SessionUser, id: number, reassignTo: number | null, ip: string): Promise<void> {
   const u = await getUser(env.DB, id);
+  if (u.auth_source === 'portal') throw forbidden('Portal-managed accounts must be removed in the Codemo Portal.');
   if (u.role === 'owner') throw forbidden('The owner account cannot be deleted.');
   if (u.id === actor.id) throw forbidden('You cannot delete yourself.');
   const stmts: D1PreparedStatement[] = [];
