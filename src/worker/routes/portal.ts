@@ -123,6 +123,23 @@ portal.put('/restore', async (c) => {
   return c.json({ ok: true, mailboxAddresses: addresses });
 });
 
+function safeAssertionErrorMessage(err: unknown): string {
+  const msg = err instanceof Error ? err.message : '';
+  if (msg.includes('not configured')) {
+    return 'Worker Portal SSO variables are missing (PORTAL_SSO_PUBLIC_KEY / PORTAL_SSO_ISSUER / PORTAL_SSO_AUDIENCE).';
+  }
+  if (msg.includes('PORTAL_SSO_PUBLIC_KEY is invalid')) {
+    return 'Worker PORTAL_SSO_PUBLIC_KEY is invalid or malformed.';
+  }
+  if (msg.includes('signature')) {
+    return 'Assertion signature failed: Worker PORTAL_SSO_PUBLIC_KEY does not match Portal OPENINBOX_SSO_PRIVATE_KEY.';
+  }
+  if (msg.includes('issuer or audience')) {
+    return 'Assertion issuer or audience mismatch: verify PORTAL_SSO_ISSUER matches Portal PORTAL_URL and PORTAL_SSO_AUDIENCE matches OPENINBOX_SSO_AUDIENCE.';
+  }
+  return 'The Portal administrator assertion is expired or invalid.';
+}
+
 async function adminAssertion(c: Context<AppBindings>) {
   const authorization = c.req.header('authorization') ?? '';
   const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
@@ -130,8 +147,8 @@ async function adminAssertion(c: Context<AppBindings>) {
   let assertion;
   try {
     assertion = await verifyPortalAssertion(c.env, token, 'openinbox:admin');
-  } catch {
-    throw unauthorized('The Portal administrator assertion is expired or invalid.');
+  } catch (err) {
+    throw unauthorized(safeAssertionErrorMessage(err));
   }
   await consumePortalJti(c.env.DB, assertion.jti, assertion.exp);
   return assertion;

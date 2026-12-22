@@ -152,6 +152,15 @@ function decodeJsonSegment(segment: string): Record<string, unknown> {
 // Verify a compact ES256 JWS using WebCrypto, which is available in Workers. The verifier is
 // intentionally strict: no algorithm negotiation, key URLs, critical extensions, or unverified
 // authorization claims are accepted.
+function normalizeConfiguredUrl(raw: string): string {
+  const cleaned = raw.trim().replace(/^"|"$/g, '');
+  try {
+    return new URL(cleaned).origin;
+  } catch {
+    return cleaned.replace(/\/+$/, '');
+  }
+}
+
 export async function verifyPortalAssertion(env: Env, token: string, expectedScope = 'openinbox:login'): Promise<PortalAssertion> {
   if (!env.PORTAL_SSO_PUBLIC_KEY || !env.PORTAL_SSO_ISSUER || !env.PORTAL_SSO_AUDIENCE) {
     throw new Error('Portal sign-in is not configured.');
@@ -164,7 +173,12 @@ export async function verifyPortalAssertion(env: Env, token: string, expectedSco
   if (header.alg !== 'ES256' || header.typ !== 'JWT' || header.crit !== undefined || header.jku !== undefined || header.x5u !== undefined) {
     throw new Error('Invalid assertion header.');
   }
-  const key = await crypto.subtle.importKey('spki', pemBytes(env.PORTAL_SSO_PUBLIC_KEY), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  let key: CryptoKey;
+  try {
+    key = await crypto.subtle.importKey('spki', pemBytes(env.PORTAL_SSO_PUBLIC_KEY), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  } catch {
+    throw new Error('Worker PORTAL_SSO_PUBLIC_KEY is invalid.');
+  }
   const valid = await crypto.subtle.verify(
     { name: 'ECDSA', hash: 'SHA-256' },
     key,
@@ -175,8 +189,12 @@ export async function verifyPortalAssertion(env: Env, token: string, expectedSco
 
   const p = decodeJsonSegment(encodedPayload);
   const now = Math.floor(Date.now() / 1000);
+  const expectedIssuer = normalizeConfiguredUrl(env.PORTAL_SSO_ISSUER);
+  const expectedAudience = env.PORTAL_SSO_AUDIENCE.trim().replace(/^"|"$/g, '');
   const audience = Array.isArray(p.aud) ? p.aud : [p.aud];
-  if (p.iss !== env.PORTAL_SSO_ISSUER || !audience.includes(env.PORTAL_SSO_AUDIENCE)) throw new Error('Invalid assertion issuer or audience.');
+  if (typeof p.iss !== 'string' || normalizeConfiguredUrl(p.iss) !== expectedIssuer || !audience.includes(expectedAudience)) {
+    throw new Error('Invalid assertion issuer or audience.');
+  }
   if (typeof p.iat !== 'number' || typeof p.exp !== 'number' || p.iat > now + 30 || p.exp <= now || p.exp - p.iat > 60) throw new Error('Expired or invalid assertion.');
   if (typeof p.sub !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.sub)) throw new Error('Invalid assertion subject.');
   if (typeof p.jti !== 'string' || !/^[A-Za-z0-9_-]{20,100}$/.test(p.jti)) throw new Error('Invalid assertion identifier.');
