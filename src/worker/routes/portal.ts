@@ -701,3 +701,71 @@ portal.put('/admin/users/:portalUserId', async (c) => {
   await c.env.DB.batch(statements);
   return c.json({ ok: true, portalUserId: input.portalUserId, enabled: input.enabled, mailboxAddresses: input.enabled ? addresses : [] });
 });
+
+portal.delete('/admin/users/:portalUserId', async (c) => {
+  const actor = await adminAssertion(c);
+  const portalUserId = c.req.param('portalUserId');
+  const deletePersonalMailboxes = c.req.query('deletePersonalMailboxes') !== '0';
+  const existing = await first<{ id: number; auth_source: string; email: string }>(
+    c.env.DB,
+    'SELECT id, auth_source, email FROM users WHERE portal_user_id = ?',
+    portalUserId,
+  );
+  if (!existing) {
+    return c.json({ ok: true, portalUserId, deletedUser: false, deletedMailboxes: [] });
+  }
+  if (existing.auth_source !== 'portal') {
+    throw conflict('This account is not Portal-managed and cannot be removed by the Portal.');
+  }
+
+  const memberBoxes = deletePersonalMailboxes
+    ? await all<{ id: number; address: string; kind: string }>(
+        c.env.DB,
+        `SELECT m.id, m.address, m.kind
+           FROM mailbox_members mm
+           JOIN mailboxes m ON m.id = mm.mailbox_id
+          WHERE mm.user_id = ?`,
+        existing.id,
+      )
+    : [];
+
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(existing.id),
+    c.env.DB.prepare('DELETE FROM mailbox_members WHERE user_id = ?').bind(existing.id),
+    c.env.DB.prepare("DELETE FROM users WHERE id = ? AND portal_user_id = ? AND auth_source = 'portal'").bind(existing.id, portalUserId),
+    auditStmt(c.env.DB, {
+      action: 'portal.user_deleted',
+      target: portalUserId,
+      details: { actorPortalUserId: actor.sub, email: existing.email },
+      ip: clientIp(c),
+    }),
+  ]);
+
+  const deletedMailboxes: string[] = [];
+  if (deletePersonalMailboxes && memberBoxes.length > 0) {
+    const settings = await loadSettings(c.env.DB);
+    for (const box of memberBoxes) {
+      if (box.kind !== 'personal') continue;
+      const remaining = await first<{ cnt: number }>(
+        c.env.DB,
+        'SELECT COUNT(*) AS cnt FROM mailbox_members WHERE mailbox_id = ?',
+        box.id,
+      );
+      if ((remaining?.cnt ?? 0) > 0) continue;
+      const raws = await deleteMailbox(c.env.DB, box.id);
+      await deleteBlobs(c.env, settings, [
+        ...raws.d1.map((key) => ({ raw_key: key, raw_store: 'd1' as const })),
+        ...raws.r2.map((key) => ({ raw_key: key, raw_store: 'r2' as const })),
+      ]);
+      deletedMailboxes.push(box.address.toLowerCase());
+      await auditStmt(c.env.DB, {
+        action: 'portal.mailbox_deleted',
+        target: box.address,
+        details: { actorPortalUserId: actor.sub, reason: 'user_deleted' },
+        ip: clientIp(c),
+      }).run();
+    }
+  }
+
+  return c.json({ ok: true, portalUserId, deletedUser: true, deletedMailboxes });
+});
