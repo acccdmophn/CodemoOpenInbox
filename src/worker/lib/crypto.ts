@@ -1,0 +1,185 @@
+// WebCrypto helpers: AES-GCM for stored credentials (keyed by ENCRYPTION_KEY), hashing, tokens.
+import type { Env } from '../env';
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+export function toBase64Url(bytes: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function fromBase64Url(input: string): Uint8Array {
+  const text = input.replace(/=+$/, '');
+  const b64 = text.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((text.length + 3) % 4);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function randomBytes(n: number): Uint8Array {
+  return crypto.getRandomValues(new Uint8Array(n));
+}
+
+export function randomToken(bytes = 32): string {
+  return toBase64Url(randomBytes(bytes));
+}
+
+export function hex(bytes: ArrayBuffer | Uint8Array): string {
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function sha256Hex(data: string | Uint8Array): Promise<string> {
+  const bytes = typeof data === 'string' ? encoder.encode(data) : data;
+  return hex(await crypto.subtle.digest('SHA-256', bytes));
+}
+
+// Constant-time comparison. Hashing first makes the lengths equal, so length leaks nothing.
+export async function safeEqual(a: string, b: string): Promise<boolean> {
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(a)),
+    crypto.subtle.digest('SHA-256', encoder.encode(b)),
+  ]);
+  const x = new Uint8Array(ha);
+  const y = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
+const keyCache = new Map<string, Promise<CryptoKey>>();
+
+// HKDF turns any ENCRYPTION_KEY string into a 256-bit AES-GCM key.
+function aesKey(secret: string): Promise<CryptoKey> {
+  let key = keyCache.get(secret);
+  if (!key) {
+    key = (async () => {
+      const base = await crypto.subtle.importKey('raw', encoder.encode(secret), 'HKDF', false, ['deriveKey']);
+      return crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-256', salt: encoder.encode('openinbox'), info: encoder.encode('openinbox credentials v1') },
+        base,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt'],
+      );
+    })();
+    keyCache.set(secret, key);
+  }
+  return key;
+}
+
+export class EncryptionKeyError extends Error {}
+
+function currentSecret(env: Env): string {
+  if (!env.ENCRYPTION_KEY) throw new EncryptionKeyError('ENCRYPTION_KEY is not set.');
+  return env.ENCRYPTION_KEY;
+}
+
+// Output format: "v1.<iv>.<ciphertext>", both base64url.
+export async function encrypt(env: Env, plaintext: string): Promise<string> {
+  const iv = randomBytes(12);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aesKey(currentSecret(env)), encoder.encode(plaintext));
+  return `v1.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ct))}`;
+}
+
+// Tries ENCRYPTION_KEY, then ENCRYPTION_KEY_PREVIOUS (set during a key rotation).
+export async function decrypt(env: Env, payload: string): Promise<string> {
+  const [version, ivText, ctText] = payload.split('.');
+  if (version !== 'v1' || !ivText || !ctText) throw new EncryptionKeyError('Unknown encrypted value format.');
+  const secrets = [currentSecret(env), env.ENCRYPTION_KEY_PREVIOUS].filter((s): s is string => !!s);
+  for (const secret of secrets) {
+    try {
+      const pt = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: fromBase64Url(ivText) },
+        await aesKey(secret),
+        fromBase64Url(ctText),
+      );
+      return decoder.decode(pt);
+    } catch {
+      // try the next key
+    }
+  }
+  throw new EncryptionKeyError('Stored credentials cannot be decrypted. Was ENCRYPTION_KEY changed?');
+}
+
+export async function encryptJson(env: Env, value: unknown): Promise<string> {
+  return encrypt(env, JSON.stringify(value));
+}
+
+export async function decryptJson<T>(env: Env, payload: string): Promise<T> {
+  return JSON.parse(await decrypt(env, payload)) as T;
+}
+
+export async function hmacSha256(key: Uint8Array | string, data: string | Uint8Array): Promise<Uint8Array> {
+  const k = await crypto.subtle.importKey(
+    'raw',
+    typeof key === 'string' ? encoder.encode(key) : key,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  return new Uint8Array(await crypto.subtle.sign('HMAC', k, typeof data === 'string' ? encoder.encode(data) : data));
+}
+
+export interface PortalAssertion {
+  iss: string;
+  aud: string | string[];
+  sub: string;
+  iat: number;
+  exp: number;
+  jti: string;
+  scope: string;
+  email: string;
+  name: string;
+}
+
+function pemBytes(pem: string): Uint8Array {
+  const normalized = pem.trim().replace(/^"|"$/g, '').replace(/\\n/g, '\n');
+  const body = normalized.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
+  const binary = atob(body);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+function decodeJsonSegment(segment: string): Record<string, unknown> {
+  const bytes = fromBase64Url(segment);
+  const value: unknown = JSON.parse(decoder.decode(bytes));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid assertion payload.');
+  return value as Record<string, unknown>;
+}
+
+// Verify a compact ES256 JWS using WebCrypto, which is available in Workers. The verifier is
+// intentionally strict: no algorithm negotiation, key URLs, critical extensions, or unverified
+// authorization claims are accepted.
+export async function verifyPortalAssertion(env: Env, token: string, expectedScope = 'openinbox:login'): Promise<PortalAssertion> {
+  if (!env.PORTAL_SSO_PUBLIC_KEY || !env.PORTAL_SSO_ISSUER || !env.PORTAL_SSO_AUDIENCE) {
+    throw new Error('Portal sign-in is not configured.');
+  }
+  if (token.length > 8192) throw new Error('Invalid assertion.');
+  const parts = token.split('.');
+  if (parts.length !== 3) throw new Error('Invalid assertion.');
+  const [encodedHeader, encodedPayload, encodedSignature] = parts;
+  const header = decodeJsonSegment(encodedHeader);
+  if (header.alg !== 'ES256' || header.typ !== 'JWT' || header.crit !== undefined || header.jku !== undefined || header.x5u !== undefined) {
+    throw new Error('Invalid assertion header.');
+  }
+  const key = await crypto.subtle.importKey('spki', pemBytes(env.PORTAL_SSO_PUBLIC_KEY), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const valid = await crypto.subtle.verify(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    key,
+    fromBase64Url(encodedSignature),
+    encoder.encode(`${encodedHeader}.${encodedPayload}`),
+  );
+  if (!valid) throw new Error('Invalid assertion signature.');
+
+  const p = decodeJsonSegment(encodedPayload);
+  const now = Math.floor(Date.now() / 1000);
+  const audience = Array.isArray(p.aud) ? p.aud : [p.aud];
+  if (p.iss !== env.PORTAL_SSO_ISSUER || !audience.includes(env.PORTAL_SSO_AUDIENCE)) throw new Error('Invalid assertion issuer or audience.');
+  if (typeof p.iat !== 'number' || typeof p.exp !== 'number' || p.iat > now + 30 || p.exp <= now || p.exp - p.iat > 60) throw new Error('Expired or invalid assertion.');
+  if (typeof p.sub !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.sub)) throw new Error('Invalid assertion subject.');
+  if (typeof p.jti !== 'string' || !/^[A-Za-z0-9_-]{20,100}$/.test(p.jti)) throw new Error('Invalid assertion identifier.');
+  if (p.scope !== expectedScope || typeof p.email !== 'string' || p.email.length > 320 || typeof p.name !== 'string' || p.name.length > 120) throw new Error('Invalid assertion claims.');
+  return p as unknown as PortalAssertion;
+}

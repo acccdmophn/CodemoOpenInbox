@@ -1,0 +1,30 @@
+{
+  // CodemoInbox: one Cloudflare Worker serves the API, web app (static assets), inbound mail (email()),
+  // and scheduled jobs (scheduled()). When database_id is omitted, `wrangler deploy` provisions a fresh
+  // D1 database named "codemoinbox" and the Worker applies its own migrations on first request.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "codemoinbox",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "assets": {
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "codemoinbox",
+      "migrations_dir": "src/worker/db/migrations"
+    }
+  ],
+  "triggers": {
+    "crons": ["* * * * *", "17 3 * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "traces": { "enabled": true }
+  },
+  "upload_source_maps": true
+}
