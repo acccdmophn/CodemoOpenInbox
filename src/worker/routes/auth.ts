@@ -5,7 +5,7 @@ import { body } from '../lib/validate';
 import { loginSchema, recoverSchema, totpSchema } from '../../shared/schemas';
 import { isSetupComplete, loadSettings } from '../db/settings';
 import { first } from '../db/db';
-import { createSession, destroySession, ensureCsrfCookie, portalAccountAllowed } from '../auth/session';
+import { createSession, destroySession, ensureCsrfCookie, inspectPortalAccountAccess } from '../auth/session';
 import { accountKey, assertNotLimited, clearFailures, clientIpKey, KEY_CHECK_PER_IP, knownLogin, limitedError, limitedFor, LOGIN_PER_ACCOUNT, LOGIN_PER_IP, recordFailure, rememberLogin } from '../auth/rate-limit';
 import { clientIp } from '../auth/middleware';
 import { DUMMY_HASH, verifyPassword } from '../lib/password';
@@ -91,7 +91,7 @@ auth.post('/login', async (c) => {
 // body so it never appears in browser history, query strings, or referrer headers. Accounts must
 // be provisioned by a Portal administrator before this endpoint will create a session.
 auth.post('/portal-sso', async (c) => {
-  const expectedOrigin = c.env.PORTAL_ORIGIN;
+  const expectedOrigin = (c.env.PORTAL_ORIGIN ?? '').trim().replace(/^"|"$/g, '');
   const origin = c.req.header('origin');
   let parsedOrigin: URL;
   try {
@@ -126,8 +126,20 @@ auth.post('/portal-sso', async (c) => {
   if (!user || user.status !== 'active' || user.role !== 'member' || user.email.toLowerCase() !== assertion.email.toLowerCase()) {
     throw new HttpError(403, 'mail_access_unavailable', 'Your Codemo inbox access is not active. Ask a Portal administrator to check your account and mailbox assignment.');
   }
-  if (!(await portalAccountAllowed(c, assertion.sub, true))) {
-    throw new HttpError(403, 'mail_access_unavailable', 'Your Portal inbox assignment is no longer active. Return to the Portal and ask an administrator to check access.');
+  const accessCheck = await inspectPortalAccountAccess(c, assertion.sub, true);
+  if (!accessCheck.allowed) {
+    const reason = accessCheck.reason ?? '';
+    const detail =
+      reason === 'introspection_unconfigured'
+        ? 'Worker PORTAL_INTROSPECTION_URL or PORTAL_INTROSPECTION_SECRET is not set in Cloudflare Worker settings.'
+        : reason.startsWith('introspection_http_401') || reason.startsWith('introspection_http_503')
+          ? `Portal introspection failed (${reason}): check PORTAL_INTROSPECTION_SECRET matches Vercel OPENINBOX_INTROSPECTION_SECRET.`
+          : reason === 'introspection_unreachable'
+            ? 'Could not reach the Portal introspection endpoint in time. Please try again.'
+            : reason === 'mailbox_mismatch'
+              ? 'Mailbox grants are out of sync between Portal and Worker. Re-save access in the Portal.'
+              : 'Your Portal inbox assignment is no longer active. Return to the Portal and ask an administrator to check access.';
+    throw new HttpError(403, 'mail_access_unavailable', detail);
   }
   const membership = await first<{ id: number }>(c.env.DB, 'SELECT mailbox_id AS id FROM mailbox_members WHERE user_id = ? LIMIT 1', user.id);
   if (!membership) throw new HttpError(403, 'mailbox_unassigned', 'No inbox has been assigned to your account yet. Ask a Portal administrator for access.');

@@ -28,12 +28,18 @@ import { R2S3Store, type R2Config } from '../storage/r2';
 import { cloudflareUsage, growthEstimate, storageSummary } from '../services/usage';
 import { badRequest, errorMessage } from '../lib/errors';
 import { deleteBlobs } from '../services/threads';
-import { noteRecentSenders } from '../services/sender-logos';
+import { noteRecentSenders, withSenderLogos } from '../services/sender-logos';
 import { overview } from '../services/overview';
 import { parseJson } from '../lib/json';
 import { enforceDmarc, fetchLogo, getSenderLogo, removeSenderLogo, setSenderLogo } from '../services/bimi';
 import { listSuppressions, removeSuppression } from '../services/webhooks';
-import { retryMessage } from '../services/send';
+import { composeSchema, sendSchema, threadActionSchema } from '../../shared/schemas';
+import { FOLDERS, type Folder } from '../../shared/constants';
+import { accessibleMailboxes, assertMailbox, assertMessage, assertThread } from '../auth/access';
+import { applyThreadAction, getThread, listThreads, messageBody, searchThreads, unreadCounts, type ThreadAction } from '../services/threads';
+import { attachmentBytes, deleteDraft, retryMessage, saveDraft, sendDraft } from '../services/send';
+import { toBase64Url } from '../lib/crypto';
+import type { SessionUser } from '../types';
 import { forwardDestinations } from '../services/forwarding';
 
 export const portal = new Hono<AppBindings>();
@@ -785,4 +791,185 @@ portal.delete('/admin/users/:portalUserId', async (c) => {
   }
 
   return c.json({ ok: true, portalUserId, deletedUser: true, deletedMailboxes });
+});
+
+async function memberMailAssertion(c: Context<AppBindings>): Promise<SessionUser> {
+  const authorization = c.req.header('authorization') ?? '';
+  const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+  if (!token) throw unauthorized('A Portal mail assertion is required.');
+  let assertion;
+  try {
+    assertion = await verifyPortalAssertion(c.env, token, 'openinbox:mail');
+  } catch (err) {
+    throw unauthorized(safeAssertionErrorMessage(err));
+  }
+  await consumePortalJti(c.env.DB, assertion.jti, assertion.exp);
+  const row = await first<{ id: number; email: string; name: string; role: 'owner' | 'admin' | 'member'; status: string; preferences: string }>(
+    c.env.DB,
+    "SELECT id, email, name, role, status, preferences FROM users WHERE portal_user_id = ? AND auth_source = 'portal'",
+    assertion.sub,
+  );
+  if (!row || row.status !== 'active' || row.email.toLowerCase() !== assertion.email.toLowerCase()) {
+    throw forbidden('Your Portal inbox access is not active yet.');
+  }
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    role: row.role,
+    mustChangePassword: false,
+    totpEnabled: false,
+    preferences: parseJson(row.preferences, {}),
+    authSource: 'portal',
+    portalUserId: assertion.sub,
+  };
+}
+
+async function memberMailboxScope(c: Context<AppBindings>, user: SessionUser, mailboxParam: string | undefined): Promise<number[]> {
+  const access = await accessibleMailboxes(c.env.DB, user);
+  if (!access.length) return [];
+  if (!mailboxParam || mailboxParam === 'all') return access.map((a) => a.mailboxId);
+  const id = Number(mailboxParam);
+  if (!Number.isSafeInteger(id) || !access.some((a) => a.mailboxId === id)) throw new HttpError(404, 'mailbox_not_found', 'Mailbox not found.');
+  return [id];
+}
+
+portal.get('/mail/mailboxes', async (c) => {
+  const user = await memberMailAssertion(c);
+  const access = await accessibleMailboxes(c.env.DB, user);
+  if (!access.length) return c.json([]);
+  const ids = access.map((a) => a.mailboxId);
+  const placeholdersList = ids.map(() => '?').join(',');
+  const [boxes, addresses, unread] = await Promise.all([
+    all<{ id: number; address: string; display_name: string; kind: string; signature: string; state: number }>(
+      c.env.DB,
+      `SELECT id, address, display_name, kind, signature, state FROM mailboxes WHERE id IN (${placeholdersList}) ORDER BY address`,
+      ...ids,
+    ),
+    all<{ id: number; address: string; mailbox_id: number; is_primary: number; display_name: string | null }>(
+      c.env.DB,
+      `SELECT id, address, mailbox_id, is_primary, display_name FROM addresses WHERE mailbox_id IN (${placeholdersList}) ORDER BY is_primary DESC, address`,
+      ...ids,
+    ),
+    unreadCounts(c.env.DB, ids),
+  ]);
+  return c.json(
+    boxes.map((b) => ({
+      id: b.id,
+      address: b.address,
+      displayName: b.display_name,
+      kind: b.kind,
+      canSend: access.find((a) => a.mailboxId === b.id)?.canSend ?? false,
+      signature: b.signature,
+      state: b.state,
+      addresses: addresses.filter((a) => a.mailbox_id === b.id).map((a) => ({ id: a.id, address: a.address, isPrimary: !!a.is_primary, displayName: a.display_name })),
+      unread: unread[b.id] ?? {},
+    })),
+  );
+});
+
+portal.get('/mail/threads', async (c) => {
+  const user = await memberMailAssertion(c);
+  const mailboxIds = await memberMailboxScope(c, user, c.req.query('mailbox'));
+  if (!mailboxIds.length) return c.json({ threads: [], nextCursor: null });
+  const view = (c.req.query('view') ?? 'inbox') as Folder | 'label' | 'scheduled' | 'assigned';
+  if (![...FOLDERS, 'label', 'scheduled', 'assigned'].includes(view)) throw badRequest('Unknown view.');
+  const labelId = c.req.query('label') ? Number(c.req.query('label')) : undefined;
+  return c.json(await listThreads(c.env.DB, { mailboxIds, view, labelId, userId: user.id, cursor: c.req.query('cursor') }));
+});
+
+portal.get('/mail/search', async (c) => {
+  const user = await memberMailAssertion(c);
+  const q = (c.req.query('q') ?? '').slice(0, 500);
+  if (!q.trim()) return c.json({ threads: [] });
+  const mailboxIds = await memberMailboxScope(c, user, c.req.query('mailbox'));
+  if (!mailboxIds.length) return c.json({ threads: [] });
+  return c.json({ threads: await searchThreads(c.env.DB, mailboxIds, q) });
+});
+
+portal.get('/mail/threads/:id', async (c) => {
+  const user = await memberMailAssertion(c);
+  const t = await assertThread(c.env.DB, user, intId(c, 'id'));
+  const data = await getThread(c.env.DB, t.threadId);
+  if ((await loadSettings(c.env.DB)).senderLogos === 'on') await withSenderLogos(c.env.DB, data.messages);
+  return c.json({ ...data, canSend: t.canSend });
+});
+
+portal.get('/mail/messages/:id/body', async (c) => {
+  const user = await memberMailAssertion(c);
+  const m = await assertMessage(c.env.DB, user, intId(c, 'id'));
+  return c.json(await messageBody(c.env.DB, m.messageId));
+});
+
+portal.get('/mail/attachments/:id', async (c) => {
+  const user = await memberMailAssertion(c);
+  const a = await first<{ id: number; message_id: number; filename: string; content_type: string; stored: number }>(
+    c.env.DB,
+    'SELECT id, message_id, filename, content_type, stored FROM attachments WHERE id = ?',
+    intId(c, 'id'),
+  );
+  if (!a) throw new HttpError(404, 'not_found', 'Attachment not found.');
+  await assertMessage(c.env.DB, user, a.message_id);
+  if (!a.stored) throw new HttpError(404, 'not_stored', 'This attachment was not stored. Enable R2 storage to download attachments.');
+  const bytes = await attachmentBytes(c.env, await loadSettings(c.env.DB), a.id);
+  if (!bytes) throw new HttpError(404, 'not_found', 'Attachment data is no longer available.');
+  const b64u = toBase64Url(bytes);
+  return c.json({
+    filename: a.filename || 'attachment',
+    contentType: a.content_type || 'application/octet-stream',
+    base64: b64u.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64u.length + 3) % 4),
+  });
+});
+
+portal.post('/mail/threads/actions', async (c) => {
+  const user = await memberMailAssertion(c);
+  const input = await body(c, threadActionSchema);
+  const threads: { id: number; mailboxId: number }[] = [];
+  const ACTION_CHUNK = 90;
+  for (let i = 0; i < input.threadIds.length; i += ACTION_CHUNK) {
+    const ids = input.threadIds.slice(i, i + ACTION_CHUNK);
+    const idPlaceholders = ids.map(() => '?').join(',');
+    const rows = await all<{ id: number; mailbox_id: number }>(
+      c.env.DB,
+      `SELECT t.id, t.mailbox_id FROM threads t JOIN mailbox_members mm ON mm.mailbox_id = t.mailbox_id AND mm.user_id = ? WHERE t.id IN (${idPlaceholders})`,
+      user.id,
+      ...ids,
+    );
+    threads.push(...rows.map((r) => ({ id: r.id, mailboxId: r.mailbox_id })));
+  }
+  const settings = await loadSettings(c.env.DB);
+  for (let i = 0; i < threads.length; i += ACTION_CHUNK) {
+    await applyThreadAction(c.env, settings, threads.slice(i, i + ACTION_CHUNK), input.action as ThreadAction, {
+      labelId: input.labelId,
+      until: input.until,
+      userId: input.userId,
+    });
+  }
+  return c.json({ ok: true, count: threads.length });
+});
+
+portal.post('/mail/drafts', async (c) => {
+  const user = await memberMailAssertion(c);
+  const input = await body(c, composeSchema);
+  await assertMailbox(c.env.DB, user, input.mailboxId, true);
+  return c.json(await saveDraft(c.env, user, input));
+});
+
+portal.put('/mail/drafts/:id', async (c) => {
+  const user = await memberMailAssertion(c);
+  const input = await body(c, composeSchema);
+  await assertMailbox(c.env.DB, user, input.mailboxId, true);
+  return c.json(await saveDraft(c.env, user, input, intId(c, 'id')));
+});
+
+portal.delete('/mail/drafts/:id', async (c) => {
+  const user = await memberMailAssertion(c);
+  await deleteDraft(c.env, user, intId(c, 'id'));
+  return c.json({ ok: true });
+});
+
+portal.post('/mail/drafts/:id/send', async (c) => {
+  const user = await memberMailAssertion(c);
+  const { sendAt } = await body(c, sendSchema);
+  return c.json(await sendDraft(c.env, user, intId(c, 'id'), sendAt));
 });

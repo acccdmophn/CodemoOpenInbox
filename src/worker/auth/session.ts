@@ -31,17 +31,23 @@ interface SessionRow {
 }
 
 const PORTAL_STATUS_CACHE_MS = 15_000;
+const PORTAL_INTROSPECTION_TIMEOUT_MS = 8_000;
 const portalStatusCache = new Map<string, { allowed: boolean; mailboxAddresses: string[]; checkedAt: number }>();
 
-export async function portalAccountAllowed(c: Context<AppBindings>, userId: string, forceRefresh = false): Promise<boolean> {
+export async function inspectPortalAccountAccess(
+  c: Context<AppBindings>,
+  userId: string,
+  forceRefresh = false,
+): Promise<{ allowed: boolean; reason?: string }> {
   const cached = portalStatusCache.get(userId);
   if (!forceRefresh && cached && Date.now() - cached.checkedAt < PORTAL_STATUS_CACHE_MS) {
-    if (!cached.allowed) return false;
-    return await assignmentsMatch(c.env.DB, userId, cached.mailboxAddresses);
+    if (!cached.allowed) return { allowed: false, reason: 'portal_denied' };
+    const matched = await assignmentsMatch(c.env.DB, userId, cached.mailboxAddresses);
+    return matched ? { allowed: true } : { allowed: false, reason: 'mailbox_mismatch' };
   }
-  const url = c.env.PORTAL_INTROSPECTION_URL;
-  const secret = c.env.PORTAL_INTROSPECTION_SECRET;
-  if (!url || !secret) return false;
+  const url = (c.env.PORTAL_INTROSPECTION_URL ?? '').trim().replace(/^"|"$/g, '');
+  const secret = (c.env.PORTAL_INTROSPECTION_SECRET ?? '').trim().replace(/^"|"$/g, '');
+  if (!url || !secret) return { allowed: false, reason: 'introspection_unconfigured' };
   let allowed: boolean;
   let mailboxAddresses: string[] = [];
   try {
@@ -50,9 +56,9 @@ export async function portalAccountAllowed(c: Context<AppBindings>, userId: stri
       headers: { 'Content-Type': 'application/json', 'X-OpenInbox-Introspection': secret },
       body: JSON.stringify({ userId }),
       redirect: 'error',
-      signal: AbortSignal.timeout(2500),
+      signal: AbortSignal.timeout(PORTAL_INTROSPECTION_TIMEOUT_MS),
     });
-    if (!response.ok) return false; // Fail closed if the Portal cannot confirm access.
+    if (!response.ok) return { allowed: false, reason: `introspection_http_${response.status}` }; // Fail closed if the Portal cannot confirm access.
     const result = await response.json() as { allowed?: unknown; mailboxAddresses?: unknown };
     allowed = result.allowed === true;
     if (Array.isArray(result.mailboxAddresses) && result.mailboxAddresses.every((address) => typeof address === 'string')) {
@@ -62,13 +68,20 @@ export async function portalAccountAllowed(c: Context<AppBindings>, userId: stri
     }
     if (mailboxAddresses.length === 0) allowed = false;
   } catch {
-    return false;
+    return { allowed: false, reason: 'introspection_unreachable' };
   }
   if (portalStatusCache.size > 1000) {
     for (const [key, value] of portalStatusCache) if (Date.now() - value.checkedAt >= PORTAL_STATUS_CACHE_MS) portalStatusCache.delete(key);
   }
   portalStatusCache.set(userId, { allowed, mailboxAddresses, checkedAt: Date.now() });
-  return allowed && await assignmentsMatch(c.env.DB, userId, mailboxAddresses);
+  if (!allowed) return { allowed: false, reason: 'portal_denied' };
+  const matched = await assignmentsMatch(c.env.DB, userId, mailboxAddresses);
+  return matched ? { allowed: true } : { allowed: false, reason: 'mailbox_mismatch' };
+}
+
+export async function portalAccountAllowed(c: Context<AppBindings>, userId: string, forceRefresh = false): Promise<boolean> {
+  const result = await inspectPortalAccountAccess(c, userId, forceRefresh);
+  return result.allowed;
 }
 
 async function assignmentsMatch(db: D1Database, portalUserId: string, expected: string[]): Promise<boolean> {
