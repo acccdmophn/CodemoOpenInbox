@@ -8,6 +8,32 @@ import { deleteBlobs } from './threads';
 import { bumpState } from './mailboxes';
 import { SENDER_LOGO_WINDOW } from './sender-logos';
 
+export const UNSTARRED_PORTAL_RETENTION_DAYS = 16;
+
+async function deleteThreadBatch(env: Env, rows: { id: number; mailbox_id: number }[]): Promise<number> {
+  if (!rows.length) return 0;
+  const settings = await loadSettings(env.DB);
+  const ids = rows.map((r) => r.id);
+  const [raws, uploads] = await Promise.all([
+    all<{ raw_key: string; raw_store: 'd1' | 'r2' }>(
+      env.DB,
+      `SELECT raw_key, raw_store FROM messages WHERE thread_id IN (${placeholders(ids.length)}) AND raw_key IS NOT NULL`,
+      ...ids,
+    ),
+    all<{ upload_key: string }>(
+      env.DB,
+      `SELECT a.upload_key FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.thread_id IN (${placeholders(ids.length)}) AND a.upload_key LIKE 'uploads/%'`,
+      ...ids,
+    ),
+  ]);
+  await env.DB.batch([
+    env.DB.prepare(`DELETE FROM threads WHERE id IN (${placeholders(ids.length)})`).bind(...ids),
+    ...[...new Set(rows.map((r) => r.mailbox_id))].map((m) => bumpState(env.DB, m)),
+  ]);
+  await deleteBlobs(env, settings, raws, uploads.map((u) => u.upload_key));
+  return rows.length;
+}
+
 export async function purgeOldTrash(env: Env, batch = 40): Promise<number> {
   const settings = await loadSettings(env.DB);
   const now = Date.now();
@@ -18,19 +44,30 @@ export async function purgeOldTrash(env: Env, batch = 40): Promise<number> {
     now - settings.spamRetentionDays * DAY,
     batch,
   );
-  if (!rows.length) return 0;
-  const ids = rows.map((r) => r.id);
-  const raws = await all<{ raw_key: string; raw_store: 'd1' | 'r2' }>(
+  return deleteThreadBatch(env, rows);
+}
+
+// Portal retention policy: permanently delete unstarred emails in Portal-assigned mailboxes after 16 days.
+export async function purgeUnstarredPortalThreads(env: Env, batch = 40): Promise<number> {
+  const cutoff = Date.now() - UNSTARRED_PORTAL_RETENTION_DAYS * DAY;
+  const rows = await all<{ id: number; mailbox_id: number }>(
     env.DB,
-    `SELECT raw_key, raw_store FROM messages WHERE thread_id IN (${placeholders(ids.length)}) AND raw_key IS NOT NULL`,
-    ...ids,
+    `SELECT t.id, t.mailbox_id
+       FROM threads t
+      WHERE t.starred = 0
+        AND COALESCE(NULLIF(t.last_message_at, 0), t.updated_at) < ?
+        AND EXISTS (
+          SELECT 1
+            FROM mailbox_members mm
+            JOIN users u ON u.id = mm.user_id
+           WHERE mm.mailbox_id = t.mailbox_id
+             AND u.auth_source = 'portal'
+        )
+      LIMIT ?`,
+    cutoff,
+    batch,
   );
-  await env.DB.batch([
-    env.DB.prepare(`DELETE FROM threads WHERE id IN (${placeholders(ids.length)})`).bind(...ids),
-    ...[...new Set(rows.map((r) => r.mailbox_id))].map((m) => bumpState(env.DB, m)),
-  ]);
-  await deleteBlobs(env, settings, raws);
-  return rows.length;
+  return deleteThreadBatch(env, rows);
 }
 
 export async function cleanup(env: Env): Promise<void> {

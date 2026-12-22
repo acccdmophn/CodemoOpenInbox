@@ -8,7 +8,7 @@ import { wakeSnoozed } from './services/threads';
 import { retryUnparsed } from './services/inbound';
 import { reparseQueued } from './services/reparse';
 import { refreshPendingDomains } from './services/providers';
-import { cleanup, purgeOldTrash } from './services/retention';
+import { cleanup, purgeOldTrash, purgeUnstarredPortalThreads } from './services/retention';
 import { checkDomainHealth } from './services/domains';
 import { checkForUpdate } from './services/updates';
 import { logError } from './lib/log';
@@ -27,6 +27,7 @@ export async function handleScheduled(controller: ScheduledController, env: Env)
   if (!settings.setupCompletedAt) return;
   if (controller.cron === '17 3 * * *') {
     await safely('purge', () => purgeOldTrash(env));
+    await safely('purge-portal-16d', () => purgeUnstarredPortalThreads(env));
     await safely('cleanup', () => cleanup(env));
     await safely('updates', () => checkForUpdate(env, true));
     const domains = await all<{ id: number }>(env.DB, "SELECT id FROM domains WHERE status != 'disabled' LIMIT 5");

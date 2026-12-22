@@ -134,8 +134,8 @@ auth.post('/portal-sso', async (c) => {
         ? 'Worker PORTAL_INTROSPECTION_URL or PORTAL_INTROSPECTION_SECRET is not set in Cloudflare Worker settings.'
         : reason.startsWith('introspection_http_401') || reason.startsWith('introspection_http_503')
           ? `Portal introspection failed (${reason}): check PORTAL_INTROSPECTION_SECRET matches Vercel OPENINBOX_INTROSPECTION_SECRET.`
-          : reason === 'introspection_unreachable'
-            ? 'Could not reach the Portal introspection endpoint in time. Please try again.'
+          : reason === 'introspection_redirect' || reason === 'introspection_unreachable' || reason === 'introspection_invalid_json'
+            ? `Could not verify Portal session (${accessCheck.detail ?? reason}). Please try again.`
             : reason === 'mailbox_mismatch'
               ? 'Mailbox grants are out of sync between Portal and Worker. Re-save access in the Portal.'
               : 'Your Portal inbox assignment is no longer active. Return to the Portal and ask an administrator to check access.';

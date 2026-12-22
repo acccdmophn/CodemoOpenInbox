@@ -31,14 +31,52 @@ interface SessionRow {
 }
 
 const PORTAL_STATUS_CACHE_MS = 15_000;
-const PORTAL_INTROSPECTION_TIMEOUT_MS = 8_000;
+const PORTAL_INTROSPECTION_TIMEOUT_MS = 10_000;
 const portalStatusCache = new Map<string, { allowed: boolean; mailboxAddresses: string[]; checkedAt: number }>();
+
+async function postPortalIntrospection(
+  url: string,
+  secret: string,
+  userId: string,
+): Promise<{ response?: Response; reason?: string; detail?: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort('introspection_timeout'), PORTAL_INTROSPECTION_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': 'CodemoOpenInbox-Worker/1.0',
+        'X-OpenInbox-Introspection': secret,
+      },
+      body: JSON.stringify({ userId }),
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    if (response.status >= 300 && response.status < 400) {
+      return { reason: 'introspection_redirect', detail: `HTTP ${response.status} redirect from ${new URL(url).hostname}` };
+    }
+    return { response };
+  } catch (err) {
+    let host: string;
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      host = 'invalid-url';
+    }
+    const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    return { reason: 'introspection_unreachable', detail: `${detail} (${host})` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export async function inspectPortalAccountAccess(
   c: Context<AppBindings>,
   userId: string,
   forceRefresh = false,
-): Promise<{ allowed: boolean; reason?: string }> {
+): Promise<{ allowed: boolean; reason?: string; detail?: string }> {
   const cached = portalStatusCache.get(userId);
   if (!forceRefresh && cached && Date.now() - cached.checkedAt < PORTAL_STATUS_CACHE_MS) {
     if (!cached.allowed) return { allowed: false, reason: 'portal_denied' };
@@ -50,15 +88,17 @@ export async function inspectPortalAccountAccess(
   if (!url || !secret) return { allowed: false, reason: 'introspection_unconfigured' };
   let allowed: boolean;
   let mailboxAddresses: string[] = [];
+  let attempt = await postPortalIntrospection(url, secret, userId);
+  if (!attempt.response && attempt.reason === 'introspection_unreachable') {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    attempt = await postPortalIntrospection(url, secret, userId);
+  }
+  if (!attempt.response) {
+    return { allowed: false, reason: attempt.reason ?? 'introspection_unreachable', detail: attempt.detail };
+  }
+  const response = attempt.response;
+  if (!response.ok) return { allowed: false, reason: `introspection_http_${response.status}` }; // Fail closed if the Portal cannot confirm access.
   try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-OpenInbox-Introspection': secret },
-      body: JSON.stringify({ userId }),
-      redirect: 'error',
-      signal: AbortSignal.timeout(PORTAL_INTROSPECTION_TIMEOUT_MS),
-    });
-    if (!response.ok) return { allowed: false, reason: `introspection_http_${response.status}` }; // Fail closed if the Portal cannot confirm access.
     const result = await response.json() as { allowed?: unknown; mailboxAddresses?: unknown };
     allowed = result.allowed === true;
     if (Array.isArray(result.mailboxAddresses) && result.mailboxAddresses.every((address) => typeof address === 'string')) {
@@ -68,7 +108,7 @@ export async function inspectPortalAccountAccess(
     }
     if (mailboxAddresses.length === 0) allowed = false;
   } catch {
-    return { allowed: false, reason: 'introspection_unreachable' };
+    return { allowed: false, reason: 'introspection_invalid_json' };
   }
   if (portalStatusCache.size > 1000) {
     for (const [key, value] of portalStatusCache) if (Date.now() - value.checkedAt >= PORTAL_STATUS_CACHE_MS) portalStatusCache.delete(key);

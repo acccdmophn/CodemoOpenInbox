@@ -4,8 +4,8 @@ import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import type { AppBindings } from '../types';
 import { body } from '../lib/validate';
-import { conflict, forbidden, HttpError, unauthorized } from '../lib/errors';
-import { verifyPortalAssertion, randomToken } from '../lib/crypto';
+import { conflict, forbidden, HttpError, notFound, unauthorized } from '../lib/errors';
+import { verifyPortalAssertion, randomToken, fromBase64Url, toBase64Url } from '../lib/crypto';
 import { first } from '../db/db';
 import { hashPassword } from '../lib/password';
 import { newId } from '../lib/ids';
@@ -38,7 +38,8 @@ import { FOLDERS, type Folder } from '../../shared/constants';
 import { accessibleMailboxes, assertMailbox, assertMessage, assertThread } from '../auth/access';
 import { applyThreadAction, getThread, listThreads, messageBody, searchThreads, unreadCounts, type ThreadAction } from '../services/threads';
 import { attachmentBytes, deleteDraft, retryMessage, saveDraft, sendDraft } from '../services/send';
-import { toBase64Url } from '../lib/crypto';
+import { purgeUnstarredPortalThreads } from '../services/retention';
+import { r2Store } from '../storage';
 import type { SessionUser } from '../types';
 import { forwardDestinations } from '../services/forwarding';
 
@@ -870,6 +871,11 @@ portal.get('/mail/mailboxes', async (c) => {
 
 portal.get('/mail/threads', async (c) => {
   const user = await memberMailAssertion(c);
+  try {
+    c.executionCtx.waitUntil(purgeUnstarredPortalThreads(c.env, 10).catch(() => undefined));
+  } catch {
+    // executionCtx unavailable in isolated test contexts
+  }
   const mailboxIds = await memberMailboxScope(c, user, c.req.query('mailbox'));
   if (!mailboxIds.length) return c.json({ threads: [], nextCursor: null });
   const view = (c.req.query('view') ?? 'inbox') as Folder | 'label' | 'scheduled' | 'assigned';
@@ -972,4 +978,55 @@ portal.post('/mail/drafts/:id/send', async (c) => {
   const user = await memberMailAssertion(c);
   const { sendAt } = await body(c, sendSchema);
   return c.json(await sendDraft(c.env, user, intId(c, 'id'), sendAt));
+});
+
+const portalUploadSchema = z.object({
+  filename: z.string().trim().min(1).max(200),
+  contentType: z.string().trim().max(100).default('application/octet-stream'),
+  base64: z.string().min(1).max(6_000_000),
+});
+
+portal.post('/mail/uploads', async (c) => {
+  const user = await memberMailAssertion(c);
+  const settings = await loadSettings(c.env.DB);
+  const store = settings.storageMode === 'r2' ? await r2Store(c.env, settings) : null;
+  if (!store) throw new HttpError(409, 'attachments_disabled', 'Attachments require R2 storage. Enable R2 in Worker/OpenInbox settings first.');
+  const input = await body(c, portalUploadSchema);
+  const cleanB64 = input.base64.includes(',') ? input.base64.slice(input.base64.indexOf(',') + 1) : input.base64;
+  let bytes: Uint8Array;
+  try {
+    bytes = fromBase64Url(cleanB64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''));
+  } catch {
+    throw badRequest('Invalid file payload.');
+  }
+  if (!bytes.byteLength || bytes.byteLength > 3_500_000) {
+    throw badRequest('Files uploaded via the Portal must be 3.5 MB or smaller.');
+  }
+  const filename = input.filename.replace(/[\r\n"\\/]/g, '_').slice(0, 200) || 'attachment';
+  const contentType = input.contentType.split(';')[0].trim().slice(0, 100) || 'application/octet-stream';
+  const id = crypto.randomUUID();
+  const key = `uploads/${id}`;
+  await store.put(key, bytes, contentType);
+  await run(
+    c.env.DB,
+    'INSERT INTO uploads (id, user_id, storage_key, filename, content_type, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    id,
+    user.id,
+    key,
+    filename,
+    contentType,
+    bytes.byteLength,
+    Date.now(),
+  );
+  return c.json({ id, filename, contentType, size: bytes.byteLength });
+});
+
+portal.delete('/mail/uploads/:id', async (c) => {
+  const user = await memberMailAssertion(c);
+  const u = await first<{ storage_key: string }>(c.env.DB, 'SELECT storage_key FROM uploads WHERE id = ? AND user_id = ?', c.req.param('id'), user.id);
+  if (!u) throw notFound();
+  const settings = await loadSettings(c.env.DB);
+  await (await r2Store(c.env, settings))?.delete([u.storage_key]).catch(() => undefined);
+  await run(c.env.DB, 'DELETE FROM uploads WHERE id = ?', c.req.param('id'));
+  return c.json({ ok: true });
 });
