@@ -8,6 +8,13 @@
   "compatibility_date": "2026-10-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
+  "keep_vars": true,
+  "vars": {
+    "PORTAL_ORIGIN": "https://portal.codemoteams.org",
+    "PORTAL_SSO_ISSUER": "https://portal.codemoteams.org",
+    "PORTAL_SSO_AUDIENCE": "codemo-openinbox",
+    "PORTAL_INTROSPECTION_URL": "https://portal.codemoteams.org/api/internal/openinbox/session"
+  },
   "assets": {
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
