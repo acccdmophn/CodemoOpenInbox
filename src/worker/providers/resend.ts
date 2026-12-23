@@ -61,6 +61,10 @@ function toSpecs(records: ResendRecord[] = []): (DnsRecordSpec & { status?: Reco
     }));
 }
 
+export function isResendRestrictedError(err: unknown): boolean {
+  return err instanceof ProviderError && err.status === 401 && /restricted|only send emails/i.test(err.message);
+}
+
 export class ResendAdapter implements ProviderAdapter {
   readonly type = 'resend' as const;
 
@@ -86,7 +90,7 @@ export class ResendAdapter implements ProviderAdapter {
       return { account: `${r.data?.length ?? 0} domain(s)` };
     } catch (e) {
       // Sending-only keys can't list domains but can send.
-      if (e instanceof ProviderError && e.status === 401 && /restricted/i.test(e.message)) {
+      if (isResendRestrictedError(e)) {
         return { note: 'This is a sending-only key. Domains must be verified in the Resend dashboard.' };
       }
       throw e;

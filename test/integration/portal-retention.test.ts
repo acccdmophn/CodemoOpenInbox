@@ -515,5 +515,40 @@ describe('portal mail bridge and 30-day sent retention title logs', () => {
       Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}`,
     });
     expect(((await cleanOverviewRes.json()) as { encryption: { healthy: boolean } }).encryption.healthy).toBe(true);
+
+    // Restricted sending-only Resend key: legacy failed provider_domains row still allows sending,
+    // and setup/check marks the domain verified cleanly without returning 400/502.
+    await env.DB.prepare(
+      "UPDATE provider_domains SET status = 'failed', last_error = 'Resend: This API key is restricted to only send emails' WHERE domain_id = ?",
+    )
+      .bind(domains[0].id)
+      .run();
+
+    const restrictedLimitsRes = await portalClient.request('GET', '/api/portal/mail/send-limits', undefined, {
+      Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'ops@personal.test', name: 'Ops User', scope: 'openinbox:mail' })}`,
+    });
+    expect(restrictedLimitsRes.status).toBe(200);
+    const restrictedLimits = (await restrictedLimitsRes.json()) as { mailboxes: Array<{ blockers: string[]; providerReady: boolean }> };
+    expect(restrictedLimits.mailboxes[0].providerReady).toBe(true);
+    expect(restrictedLimits.mailboxes[0].blockers).toEqual([]);
+
+    const restrictedAddRes = await portalClient.request(
+      'POST',
+      '/api/portal/admin/providers',
+      { type: 'resend', name: 'Resend Sending Only', config: { apiKey: 're_restricted_only_send' }, priority: 0, isDefault: false },
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}` },
+    );
+    expect(restrictedAddRes.status).toBe(200);
+    const restrictedAddBody = (await restrictedAddRes.json()) as { id: number; domains: Array<{ domainId: number; status: string }> };
+    expect(restrictedAddBody.domains[0].status).toBe('verified');
+
+    const restrictedCheckRes = await portalClient.request(
+      'POST',
+      `/api/portal/admin/providers/${restrictedAddBody.id}/domains/${domains[0].id}/check`,
+      undefined,
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}` },
+    );
+    expect(restrictedCheckRes.status).toBe(200);
+    expect(((await restrictedCheckRes.json()) as { status: string }).status).toBe('verified');
   });
 });

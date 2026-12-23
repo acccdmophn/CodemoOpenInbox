@@ -318,7 +318,11 @@ function graphql(body: { query: string }): Response {
 }
 
 function resend(state: FakeState, req: Request, path: string, body: any): Response {
-  if (!/^Bearer re_/.test(req.headers.get('authorization') ?? '')) return json({ statusCode: 401, name: 'validation_error', message: 'API key is invalid' }, 401);
+  const authHeader = req.headers.get('authorization') ?? '';
+  if (!/^Bearer re_/.test(authHeader)) return json({ statusCode: 401, name: 'validation_error', message: 'API key is invalid' }, 401);
+  if (authHeader === 'Bearer re_restricted_only_send' && /^\/domains/.test(path)) {
+    return json({ statusCode: 401, name: 'restricted_api_key', message: 'This API key is restricted to only send emails' }, 401);
+  }
   let r: RegExpExecArray | null;
   if (path === '/domains' && req.method === 'GET') return json({ data: state.resend.domains.map(({ records: _r, ...d }) => d) });
   if (path === '/domains' && req.method === 'POST') {

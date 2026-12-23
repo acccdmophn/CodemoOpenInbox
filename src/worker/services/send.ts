@@ -15,6 +15,7 @@ import {
   PROVIDER_INFO,
   SENT_MAIL_RETENTION_DAYS,
   UNSTARRED_MAIL_RETENTION_DAYS,
+  type ProviderType,
 } from '../../shared/constants';
 import { loadSettings, type AppSettings } from '../db/settings';
 import { all, first, placeholders, run } from '../db/db';
@@ -332,6 +333,23 @@ export async function retryMessage(env: Env, user: SessionUser | null, id: numbe
   return deliver(env, await loadSettings(db), id);
 }
 
+export function isProviderDomainReady(
+  providerType: ProviderType,
+  link?: { status: string; lastError?: string | null } | null,
+): boolean {
+  if (!PROVIDER_INFO[providerType].hasDomainApi) return true;
+  if (!link) return false;
+  if (link.status === 'verified') return true;
+  // Sending-only Resend keys reject GET /domains with 401 ("restricted to only send emails")
+  // even when the domain is verified in the Resend dashboard; Resend still enforces verification
+  // at POST /emails time, so treat restricted-key domain errors as ready rather than deadlocking.
+  return (
+    providerType === 'resend' &&
+    link.status === 'failed' &&
+    /restricted|only send emails|sending-only.*\/domains/i.test(link.lastError ?? '')
+  );
+}
+
 async function providerCandidates(db: D1Database, fromDomain: string): Promise<ProviderRow[]> {
   const domain = await first<{ id: number; provider_id: number | null; status: string }>(
     db,
@@ -342,9 +360,9 @@ async function providerCandidates(db: D1Database, fromDomain: string): Promise<P
   if (domain.status !== 'active') {
     throw new HttpError(409, 'domain_disabled', `${fromDomain} is currently disabled. Enable the domain before sending.`);
   }
-  const rows = await all<ProviderRow & { pd_status: string | null; used_today: number }>(
+  const rows = await all<ProviderRow & { pd_status: string | null; pd_error: string | null; used_today: number }>(
     db,
-    `SELECT p.*, pd.status AS pd_status, COALESCE(q.count, 0) AS used_today
+    `SELECT p.*, pd.status AS pd_status, pd.last_error AS pd_error, COALESCE(q.count, 0) AS used_today
        FROM providers p
        LEFT JOIN provider_domains pd ON pd.provider_id = p.id AND pd.domain_id = ?
        LEFT JOIN quota_usage q ON q.provider_id = p.id AND q.day = ?
@@ -355,8 +373,10 @@ async function providerCandidates(db: D1Database, fromDomain: string): Promise<P
   );
   if (!rows.length) throw new HttpError(409, 'no_provider', 'Connect a sending API provider in OpenInbox controls -> APIs & Rotation first.');
   // Providers without a domain API (SMTP, Cloudflare) have nothing to verify here; the rest need
-  // the domain verified with them.
-  const usable = rows.filter((p) => !PROVIDER_INFO[p.type].hasDomainApi || p.pd_status === 'verified');
+  // the domain verified with them (or use a sending-only Resend key checked on /emails).
+  const usable = rows.filter((p) =>
+    isProviderDomainReady(p.type, p.pd_status ? { status: p.pd_status, lastError: p.pd_error } : null),
+  );
   if (!usable.length) throw new HttpError(409, 'domain_not_verified', `${fromDomain} is not verified with an active sending provider yet. Verify it in OpenInbox controls -> APIs & Rotation.`);
   return domain.provider_id ? usable.filter((p) => p.id === domain.provider_id).concat(usable.filter((p) => p.id !== domain.provider_id)) : usable;
 }
@@ -752,8 +772,8 @@ export async function sendLimitsSummary(env: Env, user: SessionUser) {
     }
 
     const usable = providers.filter((p) => {
-      if (!PROVIDER_INFO[p.type].hasDomainApi) return true;
-      return domainLinks.some((l) => l.provider_id === p.id && l.domain_id === box.domain_id && l.status === 'verified');
+      const link = domainLinks.find((l) => l.provider_id === p.id && l.domain_id === box.domain_id);
+      return isProviderDomainReady(p.type, link ? { status: link.status, lastError: link.last_error } : null);
     });
     if (providers.length > 0 && usable.length === 0) {
       const boxLinks = domainLinks.filter((l) => providers.some((p) => p.id === l.provider_id) && l.domain_id === box.domain_id);

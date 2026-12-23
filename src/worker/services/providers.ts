@@ -9,7 +9,11 @@ import { conflict, errorMessage, HttpError, notFound } from '../lib/errors';
 import { parseJson } from '../lib/json';
 import { PROVIDER_INFO, type ProviderType } from '../../shared/constants';
 import { adapterFor, createAdapter, maskedConfig, parseProviderConfig, type ProviderConfig, type ProviderRow } from '../providers';
+import { isResendRestrictedError } from '../providers/resend';
 import { ProviderError, type DomainSetup } from '../providers/types';
+
+export const RESEND_RESTRICTED_DOMAIN_NOTE =
+  'Sending-only Resend API key active (domain verification is managed in the Resend dashboard).';
 import { cfFromEnv } from '../cloudflare/client';
 import { applyRecords, type AppliedRecord } from '../cloudflare/dns';
 import { allQuotaUse } from './quota';
@@ -240,13 +244,19 @@ export async function setupSendingDomain(env: Env, settings: AppSettings, provid
   try {
     setup = await adapter.addDomain(d.name);
   } catch (e) {
+    if (p.type === 'resend' && isResendRestrictedError(e)) {
+      await saveProviderDomain(
+        env.DB,
+        p.id,
+        d.id,
+        { externalId: null, status: 'verified', records: [] },
+        RESEND_RESTRICTED_DOMAIN_NOTE,
+      );
+      return { status: 'verified', records: [], dns: [], message: RESEND_RESTRICTED_DOMAIN_NOTE };
+    }
     const errText = errorMessage(e);
-    const restrictedNote =
-      p.type === 'resend' && /restricted/i.test(errText)
-        ? `This Resend API key is sending-only and cannot query /domains. Verify ${d.name} in Resend dashboard, then click Mark verified in OpenInbox controls -> APIs & Rotation.`
-        : errText;
-    await saveProviderDomain(env.DB, p.id, d.id, { externalId: null, status: 'failed', records: [] }, restrictedNote);
-    throw new HttpError(400, 'domain_setup_failed', restrictedNote);
+    await saveProviderDomain(env.DB, p.id, d.id, { externalId: null, status: 'failed', records: [] }, errText);
+    throw new HttpError(400, 'domain_setup_failed', errText);
   }
   let dns: AppliedRecord[] = [];
   let cfNote: string | null = null;
@@ -344,6 +354,16 @@ export async function checkSendingDomain(env: Env, providerId: number, domainId:
     await saveProviderDomain(env.DB, providerId, domainId, setup, setup.message ?? null);
     return { status: setup.status, records: setup.records, dns: [], message: setup.message };
   } catch (e) {
+    if (p.type === 'resend' && isResendRestrictedError(e)) {
+      await saveProviderDomain(
+        env.DB,
+        providerId,
+        domainId,
+        { externalId: row.external_id, status: 'verified', records: [] },
+        RESEND_RESTRICTED_DOMAIN_NOTE,
+      );
+      return { status: 'verified', records: [], dns: [], message: RESEND_RESTRICTED_DOMAIN_NOTE };
+    }
     await run(env.DB, 'UPDATE provider_domains SET last_error = ?, checked_at = ? WHERE provider_id = ? AND domain_id = ?', errorMessage(e), Date.now(), providerId, domainId);
     throw e;
   }
