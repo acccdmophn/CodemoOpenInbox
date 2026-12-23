@@ -10,7 +10,7 @@ import type { Address } from '../mail/address';
 import { THREAD_FOLDERS, type Folder } from '../../shared/constants';
 import { ftsExpression, hasTextQuery, parseSearch } from '../../shared/search';
 import { bumpState } from './mailboxes';
-import { archiveSentTitlesBeforeDelete } from './retention';
+import { archiveEmailLogsBeforeDelete } from './retention';
 
 export interface ThreadRow {
   id: number;
@@ -493,7 +493,7 @@ export async function applyThreadAction(
       stmts.push(db.prepare(`UPDATE threads SET assigned_to = ?, updated_at = ? WHERE id IN ${inList}`).bind(opts.userId ?? null, now, ...ids));
       break;
     case 'delete': {
-      await archiveSentTitlesBeforeDelete(db, ids, 'deleted', now);
+      await archiveEmailLogsBeforeDelete(db, ids, 'deleted', now);
       const raws = await all<{ raw_key: string; raw_store: 'd1' | 'r2' }>(
         db,
         `SELECT raw_key, raw_store FROM messages WHERE thread_id IN ${inList} AND raw_key IS NOT NULL`,
@@ -522,7 +522,13 @@ export async function deleteBlobs(env: Env, settings: AppSettings, raws: { raw_k
   const d1 = raws.filter((r) => r.raw_store === 'd1').map((r) => r.raw_key);
   const r2 = [...raws.filter((r) => r.raw_store === 'r2').map((r) => r.raw_key), ...uploadKeys];
   if (d1.length) await (await storeFor(env, settings, 'd1'))?.delete(d1);
-  if (r2.length) await (await storeFor(env, settings, 'r2'))?.delete(r2).catch(() => undefined);
+  if (r2.length) {
+    try {
+      await (await storeFor(env, settings, 'r2'))?.delete(r2);
+    } catch {
+      // Best-effort blob deletion: never block purge/deletion if R2 credentials are unreadable.
+    }
+  }
 }
 
 export async function searchThreads(db: D1Database, mailboxIds: number[], query: string, limit = 50): Promise<ThreadSummary[]> {

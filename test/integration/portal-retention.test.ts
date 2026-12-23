@@ -3,6 +3,7 @@ import { env } from 'cloudflare:test';
 import { Client, deliver, email, setupInstance } from '../helpers/client';
 import { useFakeApis } from '../helpers/fake';
 import { SENT_MAIL_RETENTION_DAYS, UNSTARRED_MAIL_RETENTION_DAYS } from '../../src/shared/constants';
+import { decrypt, encrypt } from '../../src/worker/lib/crypto';
 import { purgeExpiredRetention } from '../../src/worker/services/retention';
 
 async function generateEs256KeyPair() {
@@ -324,6 +325,59 @@ describe('portal mail bridge and 30-day sent retention title logs', () => {
       { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'member@personal.test', name: 'Member User', scope: 'openinbox:mail' })}` },
     );
     expect(retryUpdate.status).toBe(200);
+    // Sent & unified email logs endpoint tracks BOTH sent and received emails with direction filters
+    const logsAllRes = await portalClient.request(
+      'GET',
+      '/api/portal/mail/logs?mailbox=all&direction=all',
+      undefined,
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'member@personal.test', name: 'Member User', scope: 'openinbox:mail' })}` },
+    );
+    expect(logsAllRes.status).toBe(200);
+    const logsAllData = (await logsAllRes.json()) as { logs: Array<{ title: string; direction: string }>; counts: { all: number; sent: number; received: number } };
+    expect(logsAllData.logs.find((l) => l.title === 'Logged Portal Send Title')?.direction).toBe('sent');
+
+    // Deliver an inbound message to member@example.com, then verify it appears in Received logs & survives 16d auto-delete
+    await deliver(email({ subject: 'Inbound Contract Inquiry', messageId: 'inbound-log@sender.test' }), {
+      from: 'lead@sender.test',
+      to: 'member@example.com',
+    });
+    const receivedOnlyRes = await portalClient.request(
+      'GET',
+      '/api/portal/mail/logs?mailbox=all&direction=received',
+      undefined,
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'member@personal.test', name: 'Member User', scope: 'openinbox:mail' })}` },
+    );
+    expect(receivedOnlyRes.status).toBe(200);
+    const receivedOnlyData = (await receivedOnlyRes.json()) as { logs: Array<{ title: string; direction: string }>; counts: { all: number; sent: number; received: number } };
+    expect(receivedOnlyData.logs.map((l) => `${l.direction}:${l.title}`)).toEqual(['received:Inbound Contract Inquiry']);
+    expect(receivedOnlyData.counts).toMatchObject({ sent: 1, received: 1, all: 2 });
+
+    // Age inbound thread > 16 days and purge: thread deletes while received title log stays saved permanently
+    const memberInbox = await portalClient.request(
+      'GET',
+      '/api/portal/mail/threads?mailbox=all&view=inbox',
+      undefined,
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'member@personal.test', name: 'Member User', scope: 'openinbox:mail' })}` },
+    );
+    const inboundThreadId = ((await memberInbox.json()) as { threads: Array<{ id: number; subject: string }> }).threads.find((t) => t.subject === 'Inbound Contract Inquiry')!.id;
+    const oldMs = Date.now() - (UNSTARRED_MAIL_RETENTION_DAYS + 2) * 24 * 60 * 60 * 1000;
+    await env.DB.prepare('UPDATE threads SET last_message_at = ?, updated_at = ? WHERE id = ?').bind(oldMs, oldMs, inboundThreadId).run();
+    await purgeExpiredRetention({ ...env } as never, 40, Date.now());
+
+    const postPurgeLogsRes = await portalClient.request(
+      'GET',
+      '/api/portal/mail/logs?mailbox=all&direction=received&q=Contract',
+      undefined,
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'member@personal.test', name: 'Member User', scope: 'openinbox:mail' })}` },
+    );
+    const postPurgeLogs = (await postPurgeLogsRes.json()) as { logs: Array<{ title: string; direction: string; status: string; retentionDays: number }> };
+    expect(postPurgeLogs.logs[0]).toMatchObject({
+      title: 'Inbound Contract Inquiry',
+      direction: 'received',
+      status: 'auto_deleted',
+      retentionDays: 16,
+    });
+
     const retrySend = await portalClient.request(
       'POST',
       `/api/portal/mail/drafts/${retryId}/send`,
@@ -332,5 +386,121 @@ describe('portal mail bridge and 30-day sent retention title logs', () => {
     );
     expect(retrySend.status).toBe(200);
     expect(((await retrySend.json()) as { status: string }).status).toBe('sent');
+  });
+
+  it('handles ENCRYPTION_KEY whitespace/mismatch without blocking sending or admin recovery', async () => {
+    const portalUserId = '33333333-3333-4333-8333-333333333333';
+    const portalClient = new Client({
+      PORTAL_SSO_PUBLIC_KEY: keys.publicPem,
+      PORTAL_SSO_ISSUER: 'https://portal.example.test',
+      PORTAL_SSO_AUDIENCE: 'codemo-openinbox',
+      PORTAL_ORIGIN: 'https://portal.example.test',
+    });
+
+    // Provision member@example.com
+    const domainsRes = await portalClient.request('GET', '/api/portal/admin/domains', undefined, {
+      Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}`,
+    });
+    const domains = (await domainsRes.json()) as Array<{ id: number }>;
+    await portalClient.request(
+      'POST',
+      '/api/portal/admin/mailboxes',
+      { localPart: 'ops', domainId: domains[0].id, displayName: 'Ops Inbox', kind: 'personal', members: [] },
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}` },
+    );
+    await portalClient.request(
+      'PUT',
+      `/api/portal/admin/users/${portalUserId}`,
+      { portalUserId, email: 'ops@personal.test', name: 'Ops User', enabled: true, mailboxAddresses: ['ops@example.com'] },
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}` },
+    );
+
+    // Tolerate accidental surrounding quotes & whitespace in ENCRYPTION_KEY
+    const rawKey = 'secret-test-key-with-quotes-0123456789abcdef';
+    const cipher = await encrypt({ ENCRYPTION_KEY: rawKey } as never, 'hello-quoted-key');
+    expect(await decrypt({ ENCRYPTION_KEY: `  "${rawKey}"\n` } as never, cipher)).toBe('hello-quoted-key');
+
+    // Simulate an older provider + R2 config encrypted under a lost ENCRYPTION_KEY
+    const staleCipher = await encrypt({ ENCRYPTION_KEY: 'older-lost-key-0123456789abcdef0123456789abcdef' } as never, JSON.stringify({ apiKey: 're_stale_key' }));
+    const staleR2 = await encrypt({ ENCRYPTION_KEY: 'older-lost-key-0123456789abcdef0123456789abcdef' } as never, JSON.stringify({ accountId: 'a', bucket: 'b', accessKeyId: 'AKIASTALE', secretAccessKey: 's' }));
+    const providersRes = await portalClient.request('GET', '/api/portal/admin/providers', undefined, {
+      Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}`,
+    });
+    const firstProviderId = ((await providersRes.json()) as Array<{ id: number }>)[0].id;
+    await env.DB.prepare('UPDATE providers SET config = ?, is_default = 1, priority = 0 WHERE id = ?').bind(staleCipher, firstProviderId).run();
+    await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('storage.r2', ?, 1), ('storage.mode', 'r2', 1)").bind(staleR2).run();
+
+    // Admin providers & overview surface exact key errors instead of crashing 500
+    const brokenListRes = await portalClient.request('GET', '/api/portal/admin/providers', undefined, {
+      Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}`,
+    });
+    expect(brokenListRes.status).toBe(200);
+    const brokenList = (await brokenListRes.json()) as Array<{ credentialsError: string | null }>;
+    expect(brokenList[0].credentialsError).toMatch(/cannot be decrypted/i);
+
+    const overviewRes = await portalClient.request('GET', '/api/portal/admin/overview', undefined, {
+      Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}`,
+    });
+    expect(overviewRes.status).toBe(200);
+    const overviewData = (await overviewRes.json()) as { encryption: { healthy: boolean; issues: Array<{ source: string }> } };
+    expect(overviewData.encryption.healthy).toBe(false);
+    expect(overviewData.encryption.issues.map((i) => i.source)).toEqual(expect.arrayContaining(['r2', 'provider']));
+
+    // Add a healthy second provider in rotation: sending skips the stale provider and succeeds through #2, even with stale R2!
+    await portalClient.request(
+      'POST',
+      '/api/portal/admin/providers',
+      { type: 'resend', name: 'Fresh Resend #2', config: { apiKey: 're_fresh_working_key' }, priority: 1, isDefault: false },
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}` },
+    );
+
+    const mbRes = await portalClient.request('GET', '/api/portal/mail/mailboxes', undefined, {
+      Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'ops@personal.test', name: 'Ops User', scope: 'openinbox:mail' })}`,
+    });
+    const opsMailboxId = ((await mbRes.json()) as Array<{ id: number }>)[0].id;
+
+    // send-limits does not throw 500 when r2Enc is stale
+    const limitsRes = await portalClient.request('GET', '/api/portal/mail/send-limits', undefined, {
+      Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'ops@personal.test', name: 'Ops User', scope: 'openinbox:mail' })}`,
+    });
+    expect(limitsRes.status).toBe(200);
+    const limitsBody = (await limitsRes.json()) as { attachmentsEnabled: boolean; storageError: string | null };
+    expect(limitsBody.attachmentsEnabled).toBe(false);
+    expect(limitsBody.storageError).toMatch(/ENCRYPTION_KEY/i);
+
+    const draftRes = await portalClient.request(
+      'POST',
+      '/api/portal/mail/drafts',
+      { mailboxId: opsMailboxId, from: 'ops@example.com', to: [{ name: 'To', address: 'client@external.test' }], subject: 'Fallback rotation send', html: '<p>Hi</p>' },
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'ops@personal.test', name: 'Ops User', scope: 'openinbox:mail' })}` },
+    );
+    const { id: opsDraftId } = (await draftRes.json()) as { id: number };
+    const sendRes = await portalClient.request(
+      'POST',
+      `/api/portal/mail/drafts/${opsDraftId}/send`,
+      {},
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'ops@personal.test', name: 'Ops User', scope: 'openinbox:mail' })}` },
+    );
+    expect(sendRes.status).toBe(200);
+    expect(((await sendRes.json()) as { status: string }).status).toBe('sent');
+
+    // Overwrite the stale provider key in-place without needing old key
+    const fixProviderRes = await portalClient.request(
+      'PATCH',
+      `/api/portal/admin/providers/${firstProviderId}`,
+      { config: { apiKey: 're_replaced_key_1234' } },
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}` },
+    );
+    expect(fixProviderRes.status).toBe(200);
+
+    // Reset remaining unreadable R2 lock so instance encryption health recovers cleanly
+    const resetRes = await portalClient.request('POST', '/api/portal/admin/encryption/reset-stale', undefined, {
+      Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}`,
+    });
+    expect(resetRes.status).toBe(200);
+    const cleanOverviewRes = await portalClient.request('GET', '/api/portal/admin/overview', undefined, {
+      Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}`,
+    });
+    expect(((await cleanOverviewRes.json()) as { encryption: { healthy: boolean } }).encryption.healthy).toBe(true);
   });
 });

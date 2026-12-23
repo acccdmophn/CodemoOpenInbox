@@ -3,9 +3,9 @@
 import type { Env } from '../env';
 import type { AppSettings } from '../db/settings';
 import { all, first, run } from '../db/db';
-import { decryptJson, encrypt, encryptJson, randomToken } from '../lib/crypto';
+import { decryptJson, encrypt, encryptJson, isEncryptionKeyError, randomToken } from '../lib/crypto';
 import { newId } from '../lib/ids';
-import { conflict, errorMessage, notFound } from '../lib/errors';
+import { conflict, errorMessage, HttpError, notFound } from '../lib/errors';
 import { parseJson } from '../lib/json';
 import { PROVIDER_INFO, type ProviderType } from '../../shared/constants';
 import { adapterFor, createAdapter, maskedConfig, parseProviderConfig, type ProviderConfig, type ProviderRow } from '../providers';
@@ -30,19 +30,23 @@ export async function listProviders(env: Env) {
   );
   return Promise.all(
     rows.map(async (p) => {
-      let config: Record<string, string | number>;
+      let config: Record<string, string | number> = {};
+      let credentialsError: string | null = null;
       try {
         config = maskedConfig(p.type, await decryptJson<ProviderConfig>(env, p.config));
-      } catch {
-        config = {};
+      } catch (err) {
+        credentialsError = isEncryptionKeyError(err)
+          ? err.message
+          : 'Stored credentials cannot be read.';
       }
       const u = usage.get(p.id) ?? { today: 0, month: 0 };
       return {
         id: p.id,
         type: p.type,
         name: p.name,
-        status: p.status,
-        lastError: p.last_error,
+        status: credentialsError ? 'error' : p.status,
+        lastError: credentialsError ?? p.last_error,
+        credentialsError,
         checkedAt: p.checked_at,
         priority: p.priority,
         isDefault: !!p.is_default,
@@ -135,20 +139,39 @@ export async function updateProvider(
 ): Promise<void> {
   const p = await getProvider(env.DB, id);
   let configEnc = p.config;
+  let clearWebhook = false;
   if (patch.config && Object.keys(patch.config).length) {
-    const current = await decryptJson<ProviderConfig>(env, p.config);
-    // Masked fields left unchanged in the form keep their stored values.
+    let current: Record<string, unknown> = {};
+    let oldUnreadable = false;
+    try {
+      current = (await decryptJson<ProviderConfig>(env, p.config)) as unknown as Record<string, unknown>;
+    } catch (err) {
+      if (!isEncryptionKeyError(err)) throw err;
+      oldUnreadable = true;
+    }
     const merged: Record<string, unknown> = { ...current };
-    for (const [k, v] of Object.entries(patch.config)) if (typeof v !== 'string' || !v.includes('••')) merged[k] = v;
+    for (const [k, v] of Object.entries(patch.config)) {
+      if (typeof v !== 'string' || !v.includes('••')) merged[k] = v;
+      else if (oldUnreadable) {
+        throw new HttpError(409, 'encryption_key_mismatch', 'Old credentials could not be decrypted with the current ENCRYPTION_KEY. Enter the full API key to replace them.');
+      }
+    }
     const config = parseProviderConfig(p.type, merged);
     await createAdapter(env, p.type, config).validate();
     configEnc = await encryptJson(env, config);
+    if (oldUnreadable && p.webhook_secret) {
+      try {
+        await decryptJson(env, p.webhook_secret);
+      } catch {
+        clearWebhook = true;
+      }
+    }
   }
   const stmts: D1PreparedStatement[] = [];
   if (patch.isDefault) stmts.push(env.DB.prepare('UPDATE providers SET is_default = 0'));
   stmts.push(
     env.DB.prepare(
-      'UPDATE providers SET name = ?, config = ?, daily_limit = ?, monthly_limit = ?, is_default = ?, priority = ?, status = ?, last_error = ? WHERE id = ?',
+      `UPDATE providers SET name = ?, config = ?, daily_limit = ?, monthly_limit = ?, is_default = ?, priority = ?, status = ?, last_error = ?${clearWebhook ? ', webhook_id = NULL, webhook_secret = NULL' : ''} WHERE id = ?`,
     ).bind(
       patch.name?.trim() || p.name,
       configEnc,

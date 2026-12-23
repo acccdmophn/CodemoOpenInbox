@@ -5,7 +5,8 @@ import { z } from 'zod';
 import type { AppBindings } from '../types';
 import { body } from '../lib/validate';
 import { conflict, forbidden, HttpError, unauthorized } from '../lib/errors';
-import { portalAssertionErrorMessage, verifyPortalAssertion, randomToken } from '../lib/crypto';
+import { encrypt, encryptJson, isEncryptionKeyError, portalAssertionErrorMessage, verifyPortalAssertion, randomToken } from '../lib/crypto';
+import { diagnoseEncryptionState, reencryptAllSecrets, resetUnreadableSecrets } from '../services/encryption';
 import { first } from '../db/db';
 import { hashPassword } from '../lib/password';
 import { newId } from '../lib/ids';
@@ -23,7 +24,6 @@ import { Cloudflare, cfFromEnv, DEFAULT_CF_API } from '../cloudflare/client';
 import { checkPermissions, listZones, verifyToken, zoneAccess } from '../cloudflare/token';
 import { createDestination, deleteDestination, listDestinations } from '../cloudflare/email-routing';
 import { detectWorker } from '../cloudflare/workers';
-import { encrypt, encryptJson } from '../lib/crypto';
 import { R2S3Store, type R2Config } from '../storage/r2';
 import { cloudflareUsage, growthEstimate, storageSummary } from '../services/usage';
 import { badRequest, errorMessage } from '../lib/errors';
@@ -157,9 +157,37 @@ const portalAppBase = (c: { req: { url: string } }, settings: AppSettings) => se
 portal.get('/admin/overview', async (c) => {
   await adminAssertion(c);
   const settings = await loadSettings(c.env.DB);
-  const [data, storage] = await Promise.all([overview(c.env, settings), storageSummary(c.env, settings)]);
+  const [data, storage, encryption] = await Promise.all([
+    overview(c.env, settings),
+    storageSummary(c.env, settings),
+    diagnoseEncryptionState(c.env, c.env.DB),
+  ]);
   const daysUntilFull = await growthEstimate(c.env.DB, storage.d1Bytes);
-  return c.json({ ...data, storage: { ...storage, daysUntilFull }, version: __APP_VERSION__ });
+  return c.json({ ...data, encryption, storage: { ...storage, daysUntilFull }, version: __APP_VERSION__ });
+});
+
+portal.post('/admin/encryption/reencrypt', async (c) => {
+  const actor = await adminAssertion(c);
+  const result = await reencryptAllSecrets(c.env, c.env.DB, { skipUnreadable: true });
+  await auditStmt(c.env.DB, {
+    action: 'portal.crypto_reencrypted',
+    target: actor.sub,
+    details: { count: result.count, skipped: result.skipped.length },
+    ip: clientIp(c),
+  }).run();
+  return c.json({ ok: true, ...result });
+});
+
+portal.post('/admin/encryption/reset-stale', async (c) => {
+  const actor = await adminAssertion(c);
+  const result = await resetUnreadableSecrets(c.env, c.env.DB);
+  await auditStmt(c.env.DB, {
+    action: 'portal.crypto_stale_reset',
+    target: actor.sub,
+    details: { cleared: result.cleared },
+    ip: clientIp(c),
+  }).run();
+  return c.json({ ok: true, ...result });
 });
 
 portal.get('/admin/usage', async (c) => {
@@ -351,11 +379,28 @@ portal.delete('/admin/mailboxes/:id', async (c) => {
 });
 
 portal.get('/admin/cloudflare', async (c) => {
-  await adminAssertion(c); const settings = await loadSettings(c.env.DB); const cf = await cfFromEnv(c.env, settings).catch(() => null);
-  if (!cf) return c.json({ connected: false, source: null, permissions: [] });
-  const token = await verifyToken(cf); const zone = await first<{ zone_id: string }>(c.env.DB, 'SELECT zone_id FROM domains LIMIT 1');
+  await adminAssertion(c);
+  const settings = await loadSettings(c.env.DB);
+  let cf: Cloudflare | null = null;
+  let credentialsError: string | null = null;
+  try {
+    cf = await cfFromEnv(c.env, settings);
+  } catch (err) {
+    if (isEncryptionKeyError(err)) credentialsError = err.message;
+  }
+  if (!cf) {
+    return c.json({
+      connected: false,
+      source: settings.cfTokenEnc ? 'stored' : null,
+      credentialsError,
+      message: credentialsError,
+      permissions: [],
+    });
+  }
+  const token = await verifyToken(cf);
+  const zone = await first<{ zone_id: string }>(c.env.DB, 'SELECT zone_id FROM domains LIMIT 1');
   const permissions = token.valid && settings.cfAccountId ? await checkPermissions(cf, settings.cfAccountId, zone?.zone_id ?? null) : [];
-  return c.json({ connected: token.valid, message: token.message, source: c.env.CF_API_TOKEN ? 'secret' : 'stored', account: { id: settings.cfAccountId, name: settings.cfAccountName }, worker: { name: settings.cfWorkerName, subdomain: settings.cfWorkersSubdomain, d1Id: settings.cfD1Id }, permissions });
+  return c.json({ connected: token.valid, message: token.message, credentialsError: null, source: c.env.CF_API_TOKEN ? 'secret' : 'stored', account: { id: settings.cfAccountId, name: settings.cfAccountName }, worker: { name: settings.cfWorkerName, subdomain: settings.cfWorkersSubdomain, d1Id: settings.cfD1Id }, permissions });
 });
 portal.post('/admin/cloudflare/token', async (c) => {
   const actor = await adminAssertion(c); const { token } = await body(c, setupTokenSchema); if (c.env.CF_API_TOKEN) throw conflict('The token is configured as a Worker secret; update it in Cloudflare instead.');
@@ -373,11 +418,14 @@ portal.get('/admin/storage', async (c) => {
   const settings = await loadSettings(c.env.DB);
   const summary = await storageSummary(c.env, settings);
   let config: { bucket: string; accessKeyId: string } | null = null;
+  let credentialsError: string | null = null;
   if (settings.r2Enc) {
     try {
       const parsed = JSON.parse(await (await import('../lib/crypto')).decrypt(c.env, settings.r2Enc));
       config = { bucket: parsed.bucket, accessKeyId: `${String(parsed.accessKeyId).slice(0, 6)}…` };
-    } catch { /* masked config unavailable */ }
+    } catch (err) {
+      credentialsError = isEncryptionKeyError(err) ? err.message : errorMessage(err);
+    }
   }
   let r2Enabled: boolean | null = null;
   let bucketPermission = false;
@@ -393,7 +441,7 @@ portal.get('/admin/storage', async (c) => {
       r2Enabled = /10042|enable R2/i.test(errorMessage(e)) ? false : null;
     }
   }
-  return c.json({ mode: settings.storageMode, configured: !!config, ...config, summary, r2Enabled, bucketPermission, buckets, accountId: settings.cfAccountId });
+  return c.json({ mode: settings.storageMode, configured: !!config, credentialsError, ...config, summary, r2Enabled, bucketPermission, buckets, accountId: settings.cfAccountId });
 });
 
 portal.post('/admin/storage/bucket', async (c) => {

@@ -19,6 +19,7 @@ import {
 import { applyActions, listRecords, planRecords, type CfDnsRecord } from '../cloudflare/dns';
 import { isSpf, spfIncludes, spfLookupCount, unquoteTxt } from '../cloudflare/spf';
 import { attachCustomDomain } from '../cloudflare/workers';
+import { isEncryptionKeyError } from '../lib/crypto';
 import { badRequest, conflict, HttpError, notFound } from '../lib/errors';
 import { parseJson } from '../lib/json';
 import { newId } from '../lib/ids';
@@ -66,7 +67,15 @@ export async function getDomain(db: D1Database, id: number): Promise<DomainRow> 
 }
 
 export async function requireCf(env: Env, settings: AppSettings): Promise<Cloudflare> {
-  const cf = await cfFromEnv(env, settings);
+  let cf: Cloudflare | null;
+  try {
+    cf = await cfFromEnv(env, settings);
+  } catch (err) {
+    if (isEncryptionKeyError(err)) {
+      throw new HttpError(409, 'encryption_key_mismatch', 'Stored Cloudflare API token cannot be decrypted with the current ENCRYPTION_KEY. Paste a fresh token in Settings or fix ENCRYPTION_KEY.');
+    }
+    throw err;
+  }
   if (!cf) throw new HttpError(409, 'no_cf_token', 'Connect a Cloudflare API token first (Integrations > Cloudflare).');
   return cf;
 }

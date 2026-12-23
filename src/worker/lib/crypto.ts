@@ -79,9 +79,21 @@ function aesKey(secret: string): Promise<CryptoKey> {
 
 export class EncryptionKeyError extends Error {}
 
+export function isEncryptionKeyError(err: unknown): err is EncryptionKeyError {
+  return err instanceof EncryptionKeyError || (err instanceof Error && /Stored credentials cannot be decrypted|ENCRYPTION_KEY is not set/i.test(err.message));
+}
+
+function keyCandidates(raw?: string): string[] {
+  if (!raw) return [];
+  const trimmed = raw.trim();
+  const unquoted = trimmed.replace(/^["']|["']$/g, '').trim();
+  return [...new Set([unquoted, trimmed, raw].filter(Boolean))];
+}
+
 function currentSecret(env: Env): string {
-  if (!env.ENCRYPTION_KEY) throw new EncryptionKeyError('ENCRYPTION_KEY is not set.');
-  return env.ENCRYPTION_KEY;
+  const candidates = keyCandidates(env.ENCRYPTION_KEY);
+  if (!candidates.length) throw new EncryptionKeyError('ENCRYPTION_KEY is not set.');
+  return candidates[0];
 }
 
 // Output format: "v1.<iv>.<ciphertext>", both base64url.
@@ -91,11 +103,13 @@ export async function encrypt(env: Env, plaintext: string): Promise<string> {
   return `v1.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ct))}`;
 }
 
-// Tries ENCRYPTION_KEY, then ENCRYPTION_KEY_PREVIOUS (set during a key rotation).
+// Tries ENCRYPTION_KEY, then ENCRYPTION_KEY_PREVIOUS (tolerating pasted whitespace or quotes).
 export async function decrypt(env: Env, payload: string): Promise<string> {
   const [version, ivText, ctText] = payload.split('.');
   if (version !== 'v1' || !ivText || !ctText) throw new EncryptionKeyError('Unknown encrypted value format.');
-  const secrets = [currentSecret(env), env.ENCRYPTION_KEY_PREVIOUS].filter((s): s is string => !!s);
+  const current = keyCandidates(env.ENCRYPTION_KEY);
+  if (!current.length) throw new EncryptionKeyError('ENCRYPTION_KEY is not set.');
+  const secrets = [...new Set([...current, ...keyCandidates(env.ENCRYPTION_KEY_PREVIOUS)])];
   for (const secret of secrets) {
     try {
       const pt = await crypto.subtle.decrypt(
@@ -109,6 +123,21 @@ export async function decrypt(env: Env, payload: string): Promise<string> {
     }
   }
   throw new EncryptionKeyError('Stored credentials cannot be decrypted. Was ENCRYPTION_KEY changed?');
+}
+
+export async function decryptJsonOptional<T>(
+  env: Env,
+  payload: string | null | undefined,
+): Promise<{ ok: true; value: T | null } | { ok: false; error: string }> {
+  if (!payload) return { ok: true, value: null };
+  try {
+    return { ok: true, value: JSON.parse(await decrypt(env, payload)) as T };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Stored credentials cannot be decrypted. Was ENCRYPTION_KEY changed?',
+    };
+  }
 }
 
 export async function encryptJson(env: Env, value: unknown): Promise<string> {

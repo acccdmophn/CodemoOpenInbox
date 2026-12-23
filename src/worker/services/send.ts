@@ -18,6 +18,7 @@ import {
 } from '../../shared/constants';
 import { loadSettings, type AppSettings } from '../db/settings';
 import { all, first, placeholders, run } from '../db/db';
+import { decryptJsonOptional, isEncryptionKeyError } from '../lib/crypto';
 import { newId } from '../lib/ids';
 import { badRequest, errorMessage, HttpError, notFound } from '../lib/errors';
 import { parseJson } from '../lib/json';
@@ -517,6 +518,11 @@ export async function deliver(env: Env, settings: AppSettings, id: number): Prom
         return { status: 'sent' };
       } catch (e) {
         lastError = errorMessage(e);
+        if (isEncryptionKeyError(e)) {
+          lastRetryable = false;
+          logError('send.provider_key_error', e, { id, provider: p.type });
+          continue;
+        }
         lastRetryable = e instanceof ProviderError ? e.retryable : true;
         logError('send.provider_failed', e, { id, provider: p.type });
         if (!(e instanceof ProviderError) || !e.retryable) break; // a permanent error won't improve with another provider
@@ -585,6 +591,20 @@ async function recordSent(
            status = 'active'`,
       )
       .bind(newId(), m.mailbox_id, m.thread_id, m.id, title, m.from_addr, m.to_addrs, m.cc_addrs, now, now),
+    db
+      .prepare(
+        `INSERT INTO email_logs (id, mailbox_id, thread_id, message_id, direction, title, from_addr, to_addrs, cc_addrs, logged_at, purged_at, retention_days, status, created_at)
+         VALUES (?, ?, ?, ?, 'out', ?, ?, ?, ?, ?, NULL, ?, 'active', ?)
+         ON CONFLICT (message_id) DO UPDATE SET
+           title = excluded.title,
+           from_addr = excluded.from_addr,
+           to_addrs = excluded.to_addrs,
+           cc_addrs = excluded.cc_addrs,
+           logged_at = excluded.logged_at,
+           purged_at = NULL,
+           status = 'active'`,
+      )
+      .bind(newId(), m.mailbox_id, m.thread_id, m.id, title, m.from_addr, m.to_addrs, m.cc_addrs, now, SENT_MAIL_RETENTION_DAYS, now),
     quotaStmt(db, provider.id, Math.max(1, recipients.length)),
     dailyStatStmt(db, m.mailbox_id, 'sent'),
     counterStmt(db, 'sent', 1),
@@ -676,7 +696,18 @@ export async function sendSystemReply(
 export async function sendLimitsSummary(env: Env, user: SessionUser) {
   const db = env.DB;
   const settings = await loadSettings(db);
-  const attachmentsEnabled = settings.storageMode === 'r2' && Boolean(await r2Store(env, settings));
+  let attachmentsEnabled = false;
+  let storageError: string | null = null;
+  if (settings.storageMode === 'r2') {
+    try {
+      attachmentsEnabled = Boolean(await r2Store(env, settings));
+    } catch (err) {
+      attachmentsEnabled = false;
+      storageError = isEncryptionKeyError(err)
+        ? 'R2 storage credentials cannot be decrypted with the current ENCRYPTION_KEY. Re-save R2 credentials in Admin > Storage or reset stale credentials.'
+        : errorMessage(err);
+    }
+  }
 
   const memberBoxes = await all<{ id: number; address: string; can_send: number; domain_id: number; domain_name: string; domain_status: string; preferred_provider_id: number | null }>(
     db,
@@ -689,7 +720,14 @@ export async function sendLimitsSummary(env: Env, user: SessionUser) {
     user.id,
   );
 
-  const providers = await all<ProviderRow>(db, 'SELECT * FROM providers ORDER BY is_default DESC, priority ASC, created_at ASC');
+  const rawProviders = await all<ProviderRow>(db, 'SELECT * FROM providers ORDER BY is_default DESC, priority ASC, created_at ASC');
+  const providers: ProviderRow[] = [];
+  const unreadableProviders: string[] = [];
+  for (const p of rawProviders) {
+    const dec = await decryptJsonOptional<Record<string, unknown>>(env, p.config);
+    if (dec.ok) providers.push(p);
+    else unreadableProviders.push(p.name);
+  }
   const domainLinks = await all<{ provider_id: number; domain_id: number; status: string }>(
     db,
     'SELECT provider_id, domain_id, status FROM provider_domains',
@@ -708,7 +746,10 @@ export async function sendLimitsSummary(env: Env, user: SessionUser) {
     const blockers: string[] = [];
     if (!box.can_send) blockers.push('Read-only mailbox: administrator has disabled sending from this address.');
     if (box.domain_status !== 'active') blockers.push(`${box.domain_name} is disabled in domain settings.`);
-    if (!providers.length) blockers.push('No sending API provider connected yet.');
+    if (!rawProviders.length) blockers.push('No sending API provider connected yet.');
+    else if (!providers.length && unreadableProviders.length > 0) {
+      blockers.push(`Stored API credentials (${unreadableProviders.join(', ')}) cannot be decrypted with the current ENCRYPTION_KEY. Replace the API key in OpenInbox Admin.`);
+    }
 
     const usable = providers.filter((p) => {
       if (!PROVIDER_INFO[p.type].hasDomainApi) return true;
@@ -755,6 +796,7 @@ export async function sendLimitsSummary(env: Env, user: SessionUser) {
       inboxRetentionDays: UNSTARRED_MAIL_RETENTION_DAYS,
     },
     attachmentsEnabled,
+    storageError,
     mailboxes,
   };
 }

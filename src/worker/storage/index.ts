@@ -3,7 +3,8 @@
 // the setup survives redeploys (an R2 binding would be reset to wrangler.jsonc on every deploy).
 import type { Env } from '../env';
 import type { AppSettings } from '../db/settings';
-import { decryptJson } from '../lib/crypto';
+import { decryptJson, isEncryptionKeyError } from '../lib/crypto';
+import { logError } from '../lib/log';
 import { D1BlobStore } from './d1';
 import { R2S3Store, type R2Config } from './r2';
 
@@ -31,8 +32,13 @@ export async function r2Store(env: Env, settings: AppSettings): Promise<R2S3Stor
 // The store new data is written to.
 export async function activeStore(env: Env, settings: AppSettings): Promise<BlobStore> {
   if (settings.storageMode === 'r2') {
-    const r2 = await r2Store(env, settings);
-    if (r2) return r2;
+    try {
+      const r2 = await r2Store(env, settings);
+      if (r2) return r2;
+    } catch (err) {
+      if (!isEncryptionKeyError(err)) throw err;
+      logError('storage.r2_key_mismatch', err);
+    }
   }
   return new D1BlobStore(env.DB);
 }

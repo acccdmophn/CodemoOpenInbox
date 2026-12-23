@@ -28,6 +28,7 @@ import { loadSettings, saveSettings, type AppSettings } from '../db/settings';
 import { clientIp, currentUser } from '../auth/middleware';
 import { badRequest, conflict, errorMessage, HttpError, notFound } from '../lib/errors';
 import { decrypt, encrypt, encryptJson } from '../lib/crypto';
+import { reencryptAllSecrets } from '../services/encryption';
 import { newId } from '../lib/ids';
 import { parseJson } from '../lib/json';
 import { PROVIDER_INFO } from '../../shared/constants';
@@ -562,26 +563,8 @@ admin.patch('/settings', async (c) => {
 
 // Re-encrypts every stored secret with the current ENCRYPTION_KEY (key rotation step 2 of 3).
 admin.post('/reencrypt', async (c) => {
-  const db = c.env.DB;
-  const env = c.env;
-  let count = 0;
-  const providers = await all<{ id: number; config: string; webhook_secret: string | null }>(db, 'SELECT id, config, webhook_secret FROM providers');
-  for (const p of providers) {
-    await run(db, 'UPDATE providers SET config = ?, webhook_secret = ? WHERE id = ?', await encrypt(env, await decrypt(env, p.config)), p.webhook_secret ? await encrypt(env, await decrypt(env, p.webhook_secret)) : null, p.id);
-    count++;
-  }
-  const users = await all<{ id: number; totp_secret: string }>(db, 'SELECT id, totp_secret FROM users WHERE totp_secret IS NOT NULL');
-  for (const u of users) {
-    await run(db, 'UPDATE users SET totp_secret = ? WHERE id = ?', await encrypt(env, await decrypt(env, u.totp_secret)), u.id);
-    count++;
-  }
-  const s = await loadSettings(db, true);
-  await saveSettings(db, {
-    cfTokenEnc: s.cfTokenEnc ? await encrypt(env, await decrypt(env, s.cfTokenEnc)) : null,
-    r2Enc: s.r2Enc ? await encrypt(env, await decrypt(env, s.r2Enc)) : null,
-    keyCheck: await encrypt(env, 'openinbox'),
-  });
-  await audit(db, { userId: currentUser(c).id, action: 'crypto.reencrypted', details: { count }, ip: clientIp(c) });
+  const { count } = await reencryptAllSecrets(c.env, c.env.DB);
+  await audit(c.env.DB, { userId: currentUser(c).id, action: 'crypto.reencrypted', details: { count }, ip: clientIp(c) });
   return c.json({ ok: true, count });
 });
 

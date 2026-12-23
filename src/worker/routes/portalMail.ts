@@ -7,18 +7,19 @@ import {
   FOLDERS,
   MAX_PORTAL_ATTACHMENT_BYTES,
   SENT_MAIL_RETENTION_DAYS,
+  UNSTARRED_MAIL_RETENTION_DAYS,
   type Folder,
 } from '../../shared/constants';
 import { composeSchema, sendSchema, threadActionSchema } from '../../shared/schemas';
 import { all, first, placeholders, run } from '../db/db';
 import { loadSettings } from '../db/settings';
 import { parseJson } from '../lib/json';
-import { fromBase64, portalAssertionErrorMessage, toBase64, verifyPortalAssertion } from '../lib/crypto';
+import { fromBase64, isEncryptionKeyError, portalAssertionErrorMessage, toBase64, verifyPortalAssertion } from '../lib/crypto';
 import { badRequest, forbidden, HttpError, notFound, unauthorized } from '../lib/errors';
 import { body, intParam } from '../lib/validate';
 import { accessibleMailboxes, assertMailbox, assertMessage, assertThread } from '../auth/access';
 import { consumePortalJti } from '../services/portalAuth';
-import { listSentEmailLogs, purgeExpiredRetention } from '../services/retention';
+import { listEmailLogs, listSentEmailLogs, purgeExpiredRetention, type EmailLogDirection } from '../services/retention';
 import { attachmentBytes, deleteDraft, saveDraft, sendDraft, sendLimitsSummary } from '../services/send';
 import {
   applyThreadAction,
@@ -151,6 +152,23 @@ portalMail.get('/threads', async (c) => {
   );
 });
 
+portalMail.get('/logs', async (c) => {
+  const user = await mailAssertionUser(c);
+  const mailboxIds = await resolveMailboxScope(c.env.DB, user, c.req.query('mailbox'));
+  const dirParam = c.req.query('direction');
+  const direction: EmailLogDirection =
+    dirParam === 'sent' || dirParam === 'received' || dirParam === 'all' ? dirParam : 'all';
+  const q = c.req.query('q') ?? '';
+  const result = await listEmailLogs(c.env.DB, mailboxIds, { direction, q });
+  return c.json({
+    retentionDays: {
+      sent: SENT_MAIL_RETENTION_DAYS,
+      received: UNSTARRED_MAIL_RETENTION_DAYS,
+    },
+    ...result,
+  });
+});
+
 portalMail.get('/sent-logs', async (c) => {
   const user = await mailAssertionUser(c);
   const mailboxIds = await resolveMailboxScope(c.env.DB, user, c.req.query('mailbox'));
@@ -261,7 +279,17 @@ portalMail.post('/drafts/:id/send', async (c) => {
 portalMail.post('/uploads', async (c) => {
   const user = await mailAssertionUser(c);
   const settings = await loadSettings(c.env.DB);
-  const store = settings.storageMode === 'r2' ? await r2Store(c.env, settings) : null;
+  let store = null;
+  if (settings.storageMode === 'r2') {
+    try {
+      store = await r2Store(c.env, settings);
+    } catch (err) {
+      if (isEncryptionKeyError(err)) {
+        throw new HttpError(409, 'encryption_key_mismatch', 'Stored R2 credentials cannot be decrypted with the current ENCRYPTION_KEY. Re-save R2 credentials in OpenInbox Admin > Settings.');
+      }
+      throw err;
+    }
+  }
   if (!store) {
     throw new HttpError(409, 'attachments_disabled', 'Attachments are off. Enable R2 attachments in OpenInbox settings.');
   }

@@ -12,16 +12,20 @@ import { deleteBlobs } from './threads';
 import { bumpState } from './mailboxes';
 import { SENDER_LOGO_WINDOW } from './sender-logos';
 
-export interface SentEmailLogEntry {
+export type EmailLogDirection = 'all' | 'sent' | 'received';
+
+export interface EmailLogEntry {
   id: number;
   mailboxId: number;
   mailboxAddress: string;
   threadId: number | null;
   messageId: number | null;
+  direction: 'sent' | 'received';
   title: string;
   fromAddr: string;
   to: Address[];
   cc: Address[];
+  loggedAt: number;
   sentAt: number;
   purgedAt: number | null;
   retentionDays: number;
@@ -29,64 +33,104 @@ export interface SentEmailLogEntry {
   starred: boolean;
 }
 
+export type SentEmailLogEntry = EmailLogEntry;
+
 /**
- * Ensures every outgoing sent message in `threadIds` is preserved by subject/title in `sent_email_logs`
- * before the heavy thread, message body, and attachment records are deleted.
+ * Ensures every logged sent and received message in `threadIds` is preserved permanently by title
+ * and routing metadata in `email_logs` (and `sent_email_logs` for outbound) before thread/body deletion.
  */
-export async function archiveSentTitlesBeforeDelete(
+export async function archiveEmailLogsBeforeDelete(
   db: D1Database,
   threadIds: number[],
   status: 'auto_deleted' | 'deleted',
   now = Date.now(),
 ): Promise<void> {
   if (!threadIds.length) return;
-  const sentRows = await all<{
+  const rows = await all<{
     id: number;
     mailbox_id: number;
     thread_id: number;
+    direction: 'in' | 'out';
     subject: string;
     from_addr: string;
     to_addrs: string;
     cc_addrs: string;
     sent_at: number;
+    created_at: number;
   }>(
     db,
-    `SELECT id, mailbox_id, thread_id, subject, from_addr, to_addrs, cc_addrs, sent_at
+    `SELECT id, mailbox_id, thread_id, direction, subject, from_addr, to_addrs, cc_addrs, sent_at, created_at
        FROM messages
       WHERE thread_id IN (${placeholders(threadIds.length)})
-        AND direction = 'out'
-        AND status IN ('sent', 'delivered')`,
+        AND (
+          (direction = 'out' AND status IN ('sent', 'delivered'))
+          OR (direction = 'in' AND status IN ('received', 'unparsed'))
+        )`,
     ...threadIds,
   );
-  if (!sentRows.length) return;
+  if (!rows.length) return;
 
-  const stmts: D1PreparedStatement[] = sentRows.map((row) => {
+  const stmts: D1PreparedStatement[] = [];
+  for (const row of rows) {
     const title = (row.subject ?? '').replace(/[\r\n]+/g, ' ').trim() || '(No subject)';
-    return db
-      .prepare(
-        `INSERT INTO sent_email_logs (id, mailbox_id, thread_id, message_id, title, from_addr, to_addrs, cc_addrs, sent_at, purged_at, retention_days, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (message_id) DO UPDATE SET
-           title = CASE WHEN trim(excluded.title) != '' THEN excluded.title ELSE sent_email_logs.title END,
-           purged_at = COALESCE(sent_email_logs.purged_at, excluded.purged_at),
-           status = CASE WHEN sent_email_logs.status = 'deleted' AND excluded.status = 'auto_deleted' THEN 'deleted' ELSE excluded.status END`,
-      )
-      .bind(
-        newId(),
-        row.mailbox_id,
-        row.thread_id,
-        row.id,
-        title,
-        row.from_addr,
-        row.to_addrs,
-        row.cc_addrs,
-        row.sent_at,
-        now,
-        SENT_MAIL_RETENTION_DAYS,
-        status,
-        now,
+    const retentionDays = row.direction === 'out' ? SENT_MAIL_RETENTION_DAYS : UNSTARRED_MAIL_RETENTION_DAYS;
+    const loggedAt = row.sent_at || row.created_at || now;
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO email_logs (id, mailbox_id, thread_id, message_id, direction, title, from_addr, to_addrs, cc_addrs, logged_at, purged_at, retention_days, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (message_id) DO UPDATE SET
+             title = CASE WHEN trim(excluded.title) != '' THEN excluded.title ELSE email_logs.title END,
+             purged_at = COALESCE(email_logs.purged_at, excluded.purged_at),
+             status = CASE WHEN email_logs.status = 'deleted' AND excluded.status = 'auto_deleted' THEN 'deleted' ELSE excluded.status END`,
+        )
+        .bind(
+          newId(),
+          row.mailbox_id,
+          row.thread_id,
+          row.id,
+          row.direction,
+          title,
+          row.from_addr,
+          row.to_addrs,
+          row.cc_addrs,
+          loggedAt,
+          now,
+          retentionDays,
+          status,
+          now,
+        ),
+    );
+    if (row.direction === 'out') {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO sent_email_logs (id, mailbox_id, thread_id, message_id, title, from_addr, to_addrs, cc_addrs, sent_at, purged_at, retention_days, status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (message_id) DO UPDATE SET
+               title = CASE WHEN trim(excluded.title) != '' THEN excluded.title ELSE sent_email_logs.title END,
+               purged_at = COALESCE(sent_email_logs.purged_at, excluded.purged_at),
+               status = CASE WHEN sent_email_logs.status = 'deleted' AND excluded.status = 'auto_deleted' THEN 'deleted' ELSE excluded.status END`,
+          )
+          .bind(
+            newId(),
+            row.mailbox_id,
+            row.thread_id,
+            row.id,
+            title,
+            row.from_addr,
+            row.to_addrs,
+            row.cc_addrs,
+            loggedAt,
+            now,
+            SENT_MAIL_RETENTION_DAYS,
+            status,
+            now,
+          ),
       );
-  });
+    }
+  }
   await db.batch(stmts);
 }
 
@@ -99,7 +143,7 @@ async function deleteThreadsWithBlobs(
 ): Promise<number> {
   if (!rows.length) return 0;
   const ids = rows.map((r) => r.id);
-  await archiveSentTitlesBeforeDelete(env.DB, ids, archiveStatus, now);
+  await archiveEmailLogsBeforeDelete(env.DB, ids, archiveStatus, now);
   const [raws, uploads] = await Promise.all([
     all<{ raw_key: string; raw_store: 'd1' | 'r2' }>(
       env.DB,
@@ -173,88 +217,103 @@ export async function purgeExpiredRetention(env: Env, batch = 40, now = Date.now
   return { unstarredDeleted, sentDeleted };
 }
 
-export async function listSentEmailLogs(
+export async function listEmailLogs(
   db: D1Database,
   mailboxIds: number[],
-  opts: { q?: string; limit?: number } = {},
-): Promise<SentEmailLogEntry[]> {
-  if (!mailboxIds.length) return [];
-  const limit = Math.min(Math.max(opts.limit ?? 120, 1), 200);
+  opts: { direction?: EmailLogDirection; q?: string; limit?: number } = {},
+): Promise<{ logs: EmailLogEntry[]; counts: { all: number; sent: number; received: number } }> {
+  if (!mailboxIds.length) return { logs: [], counts: { all: 0, sent: 0, received: 0 } };
+  const directionFilter = opts.direction ?? 'all';
+  const limit = Math.min(Math.max(opts.limit ?? 150, 1), 250);
   const term = opts.q?.trim() ? `%${opts.q.trim()}%` : null;
+  const dbDir = directionFilter === 'sent' ? 'out' : directionFilter === 'received' ? 'in' : null;
+
   const rows = await all<{
     id: number;
     mailbox_id: number;
     mailbox_address: string;
     thread_id: number | null;
     message_id: number | null;
+    direction: 'in' | 'out';
     title: string;
     from_addr: string;
     to_addrs: string;
     cc_addrs: string;
-    sent_at: number;
+    logged_at: number;
     purged_at: number | null;
     retention_days: number;
     status: 'active' | 'auto_deleted' | 'deleted';
     starred: number | null;
   }>(
     db,
-    `SELECT l.id, l.mailbox_id, m.address AS mailbox_address, l.thread_id, l.message_id,
-            l.title, l.from_addr, l.to_addrs, l.cc_addrs, l.sent_at, l.purged_at, l.retention_days,
+    `SELECT l.id, l.mailbox_id, m.address AS mailbox_address, l.thread_id, l.message_id, l.direction,
+            l.title, l.from_addr, l.to_addrs, l.cc_addrs, l.logged_at, l.purged_at, l.retention_days,
             l.status, t.starred
-       FROM sent_email_logs l
+       FROM email_logs l
        JOIN mailboxes m ON m.id = l.mailbox_id
   LEFT JOIN threads t ON t.id = l.thread_id
       WHERE l.mailbox_id IN (${placeholders(mailboxIds.length)})
-        ${term ? 'AND (l.title LIKE ? OR l.from_addr LIKE ? OR l.to_addrs LIKE ?)' : ''}
-      ORDER BY l.sent_at DESC
+        ${dbDir ? 'AND l.direction = ?' : ''}
+        ${term ? 'AND (l.title LIKE ? OR l.from_addr LIKE ? OR l.to_addrs LIKE ? OR l.cc_addrs LIKE ?)' : ''}
+      ORDER BY l.logged_at DESC
       LIMIT ?`,
     ...mailboxIds,
-    ...(term ? [term, term, term] : []),
+    ...(dbDir ? [dbDir] : []),
+    ...(term ? [term, term, term, term] : []),
     limit,
   );
 
-  // Also include historical sent messages created before `sent_email_logs` existed so nothing is missed.
+  // Merge any historical messages created before email_logs existed so older mail stays visible too.
   const trackedMessageIds = new Set(rows.map((r) => r.message_id).filter((x): x is number => x !== null));
   const historical = await all<{
     id: number;
     mailbox_id: number;
     mailbox_address: string;
     thread_id: number;
+    direction: 'in' | 'out';
     subject: string;
     from_addr: string;
     to_addrs: string;
     cc_addrs: string;
     sent_at: number;
+    created_at: number;
     starred: number;
   }>(
     db,
-    `SELECT msg.id, msg.mailbox_id, m.address AS mailbox_address, msg.thread_id,
-            msg.subject, msg.from_addr, msg.to_addrs, msg.cc_addrs, msg.sent_at, t.starred
+    `SELECT msg.id, msg.mailbox_id, m.address AS mailbox_address, msg.thread_id, msg.direction,
+            msg.subject, msg.from_addr, msg.to_addrs, msg.cc_addrs, msg.sent_at, msg.created_at, t.starred
        FROM messages msg
        JOIN mailboxes m ON m.id = msg.mailbox_id
        JOIN threads t ON t.id = msg.thread_id
       WHERE msg.mailbox_id IN (${placeholders(mailboxIds.length)})
-        AND msg.direction = 'out'
-        AND msg.status IN ('sent', 'delivered')
-        ${term ? 'AND (msg.subject LIKE ? OR msg.from_addr LIKE ? OR msg.to_addrs LIKE ?)' : ''}
-      ORDER BY msg.sent_at DESC
+        AND (
+          ${dbDir === 'out'
+            ? "msg.direction = 'out' AND msg.status IN ('sent', 'delivered')"
+            : dbDir === 'in'
+              ? "msg.direction = 'in' AND msg.status IN ('received', 'unparsed')"
+              : "((msg.direction = 'out' AND msg.status IN ('sent', 'delivered')) OR (msg.direction = 'in' AND msg.status IN ('received', 'unparsed')))"}
+        )
+        ${term ? 'AND (msg.subject LIKE ? OR msg.from_addr LIKE ? OR msg.to_addrs LIKE ? OR msg.cc_addrs LIKE ?)' : ''}
+      ORDER BY COALESCE(NULLIF(msg.sent_at, 0), msg.created_at) DESC
       LIMIT ?`,
     ...mailboxIds,
-    ...(term ? [term, term, term] : []),
+    ...(term ? [term, term, term, term] : []),
     limit,
   );
 
-  const mapped: SentEmailLogEntry[] = rows.map((r) => ({
+  const mapped: EmailLogEntry[] = rows.map((r) => ({
     id: r.id,
     mailboxId: r.mailbox_id,
     mailboxAddress: r.mailbox_address,
     threadId: r.thread_id,
     messageId: r.message_id,
+    direction: r.direction === 'out' ? 'sent' : 'received',
     title: r.title,
     fromAddr: r.from_addr,
     to: parseJson<Address[]>(r.to_addrs, []),
     cc: parseJson<Address[]>(r.cc_addrs, []),
-    sentAt: r.sent_at,
+    loggedAt: r.logged_at,
+    sentAt: r.logged_at,
     purgedAt: r.purged_at,
     retentionDays: r.retention_days,
     status: r.status,
@@ -263,26 +322,76 @@ export async function listSentEmailLogs(
 
   for (const h of historical) {
     if (trackedMessageIds.has(h.id)) continue;
+    const ts = h.sent_at || h.created_at;
     mapped.push({
       id: -h.id,
       mailboxId: h.mailbox_id,
       mailboxAddress: h.mailbox_address,
       threadId: h.thread_id,
       messageId: h.id,
+      direction: h.direction === 'out' ? 'sent' : 'received',
       title: (h.subject ?? '').replace(/[\r\n]+/g, ' ').trim() || '(No subject)',
       fromAddr: h.from_addr,
       to: parseJson<Address[]>(h.to_addrs, []),
       cc: parseJson<Address[]>(h.cc_addrs, []),
-      sentAt: h.sent_at,
+      loggedAt: ts,
+      sentAt: ts,
       purgedAt: null,
-      retentionDays: SENT_MAIL_RETENTION_DAYS,
+      retentionDays: h.direction === 'out' ? SENT_MAIL_RETENTION_DAYS : UNSTARRED_MAIL_RETENTION_DAYS,
       status: 'active',
       starred: !!h.starred,
     });
   }
 
-  mapped.sort((a, b) => b.sentAt - a.sentAt);
-  return mapped.slice(0, limit);
+  mapped.sort((a, b) => b.loggedAt - a.loggedAt);
+  const sliced = mapped.slice(0, limit);
+
+  const countRows = await all<{ direction: 'in' | 'out'; n: number }>(
+    db,
+    `SELECT direction, COUNT(*) AS n
+       FROM email_logs
+      WHERE mailbox_id IN (${placeholders(mailboxIds.length)})
+        ${term ? 'AND (title LIKE ? OR from_addr LIKE ? OR to_addrs LIKE ? OR cc_addrs LIKE ?)' : ''}
+      GROUP BY direction`,
+    ...mailboxIds,
+    ...(term ? [term, term, term, term] : []),
+  );
+  const untaggedHist = await all<{ direction: 'in' | 'out'; n: number }>(
+    db,
+    `SELECT msg.direction, COUNT(*) AS n
+       FROM messages msg
+      WHERE msg.mailbox_id IN (${placeholders(mailboxIds.length)})
+        AND ((msg.direction = 'out' AND msg.status IN ('sent', 'delivered')) OR (msg.direction = 'in' AND msg.status IN ('received', 'unparsed')))
+        AND NOT EXISTS (SELECT 1 FROM email_logs e WHERE e.message_id = msg.id)
+        ${term ? 'AND (msg.subject LIKE ? OR msg.from_addr LIKE ? OR msg.to_addrs LIKE ? OR msg.cc_addrs LIKE ?)' : ''}
+      GROUP BY msg.direction`,
+    ...mailboxIds,
+    ...(term ? [term, term, term, term] : []),
+  );
+  let sentCount = 0;
+  let receivedCount = 0;
+  for (const r of [...countRows, ...untaggedHist]) {
+    if (r.direction === 'out') sentCount += Number(r.n ?? 0);
+    else receivedCount += Number(r.n ?? 0);
+  }
+
+  return {
+    logs: sliced,
+    counts: {
+      all: sentCount + receivedCount,
+      sent: sentCount,
+      received: receivedCount,
+    },
+  };
+}
+
+export async function listSentEmailLogs(
+  db: D1Database,
+  mailboxIds: number[],
+  opts: { q?: string; limit?: number } = {},
+): Promise<SentEmailLogEntry[]> {
+  const { logs } = await listEmailLogs(db, mailboxIds, { ...opts, direction: 'sent' });
+  return logs;
 }
 
 export async function cleanup(env: Env): Promise<void> {
@@ -304,7 +413,11 @@ export async function cleanup(env: Env): Promise<void> {
   const orphans = await all<{ id: string; storage_key: string }>(db, 'SELECT id, storage_key FROM uploads WHERE created_at < ? LIMIT 50', now - DAY);
   if (orphans.length) {
     const settings = await loadSettings(db);
-    await (await storeFor(env, settings, 'r2'))?.delete(orphans.map((o) => o.storage_key)).catch(() => undefined);
+    try {
+      await (await storeFor(env, settings, 'r2'))?.delete(orphans.map((o) => o.storage_key)).catch(() => undefined);
+    } catch {
+      // Ignore R2 credential errors during cleanup.
+    }
     await run(db, `DELETE FROM uploads WHERE id IN (${placeholders(orphans.length)})`, ...orphans.map((o) => o.id));
   }
 }

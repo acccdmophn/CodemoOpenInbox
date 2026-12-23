@@ -35,7 +35,7 @@ app.onError((err, c) => {
     return c.json({ error: { code: err.isAuth ? 'cloudflare_permission' : 'cloudflare_error', message: `Cloudflare: ${err.message}` } }, 502);
   }
   if (err instanceof ProviderError) return c.json({ error: { code: 'provider_error', message: err.message } }, 502);
-  if (err instanceof EncryptionKeyError) return c.json({ error: { code: 'encryption_key', message: err.message } }, 500);
+  if (err instanceof EncryptionKeyError) return c.json({ error: { code: 'encryption_key', message: err.message } }, 409);
   logError('api.unhandled', err, { path: c.req.path });
   return c.json({ error: { code: 'internal', message: 'Something went wrong. Check the Worker logs for details.' } }, 500);
 });

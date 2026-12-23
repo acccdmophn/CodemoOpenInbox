@@ -5,6 +5,7 @@
 //   4. dedupe, thread, spam and filters, then one D1 batch writes everything (FTS via triggers)
 //   5. side effects: forwarding copies, auto-reply
 import type { Env } from '../env';
+import { UNSTARRED_MAIL_RETENTION_DAYS } from '../../shared/constants';
 import { loadSettings, type AppSettings } from '../db/settings';
 import { all, first, isUniqueViolation, placeholders, run } from '../db/db';
 import { activeStore, storeFor, type BlobStore } from '../storage';
@@ -388,6 +389,25 @@ export async function ingest(c: Context, bytes: Uint8Array, o: IngestOptions): P
     stmts.push(noteSenderStmt(db, senderDomain(p.from.address), now));
   }
   stmts.push(
+    db
+      .prepare(
+        `INSERT INTO email_logs (id, mailbox_id, thread_id, message_id, direction, title, from_addr, to_addrs, cc_addrs, logged_at, purged_at, retention_days, status, created_at)
+         VALUES (?, ?, ?, ?, 'in', ?, ?, ?, ?, ?, NULL, ?, 'active', ?)
+         ON CONFLICT (message_id) DO NOTHING`,
+      )
+      .bind(
+        newId(),
+        mailboxId,
+        threadId,
+        messageId,
+        p.subject.replace(/[\r\n]+/g, ' ').trim() || '(No subject)',
+        p.from.address || o.envelopeFrom,
+        JSON.stringify(p.to.length ? p.to : [{ name: '', address: o.rcpt }]),
+        JSON.stringify(p.cc),
+        now,
+        UNSTARRED_MAIL_RETENTION_DAYS,
+        now,
+      ),
     dailyStatStmt(db, mailboxId, spamReason ? 'spam' : 'received'),
     counterStmt(db, 'messages', 1),
     ...(rawStore === 'd1' ? [counterStmt(db, 'raw_d1_bytes', bytes.byteLength)] : []),
@@ -490,6 +510,24 @@ async function storeUnparsed(c: Context, o: IngestOptions, size: number, rawKey:
       )
       .bind(messageId, threadId, o.recipient.mailboxId, o.envelopeFrom, o.rcpt, subject, snippet, now, size, rawStore ? rawKey : null, rawStore, error.slice(0, 500), now),
     db.prepare('INSERT INTO message_bodies (message_id, subject, text) VALUES (?, ?, ?)').bind(messageId, subject, snippet),
+    db
+      .prepare(
+        `INSERT INTO email_logs (id, mailbox_id, thread_id, message_id, direction, title, from_addr, to_addrs, cc_addrs, logged_at, purged_at, retention_days, status, created_at)
+         VALUES (?, ?, ?, ?, 'in', ?, ?, ?, '[]', ?, NULL, ?, 'active', ?)
+         ON CONFLICT (message_id) DO NOTHING`,
+      )
+      .bind(
+        newId(),
+        o.recipient.mailboxId,
+        threadId,
+        messageId,
+        subject,
+        o.envelopeFrom,
+        JSON.stringify([{ name: '', address: o.rcpt }]),
+        now,
+        UNSTARRED_MAIL_RETENTION_DAYS,
+        now,
+      ),
     inboundLogStmt(db, { from: o.envelopeFrom, to: o.rcpt, size, status: 'unparsed', reason: error.slice(0, 300), messageId }),
     bumpState(db, o.recipient.mailboxId),
   ]);
