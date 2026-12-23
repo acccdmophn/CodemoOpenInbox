@@ -43,17 +43,17 @@ export function LoginPage() {
       {session?.portalUrl ? (
         <div className="space-y-4">
           <div className="rounded-lg border border-border bg-surface-2 p-4 text-sm">
-            <p className="font-medium text-fg">Portal-managed inbox access</p>
+            <p className="font-medium text-fg">Direct access restricted to Codemo Portal</p>
             <p className="mt-1 text-[13px] text-muted">
               {session.portalConfigured
-                ? 'Sign in through your Codemo Portal account to open your assigned inbox automatically.'
-                : 'Portal link is set. Finish adding the Portal SSO public key and introspection secret in Worker settings, then launch from Codemo Portal.'}
+                ? 'For security, direct browser access to the standalone OpenInbox UI is disabled for members. Open My inbox inside Codemo Portal instead.'
+                : 'Portal link is set. Finish adding the Portal SSO keys and introspection secret in Worker settings, then read and send mail inside Codemo Portal.'}
             </p>
             <a
               href={session.portalUrl}
               className="mt-3 inline-flex h-10 w-full items-center justify-center rounded-md bg-primary px-4 text-sm font-medium text-primary-fg hover:opacity-95"
             >
-              Continue to Codemo Portal
+              Open Codemo Portal
             </a>
           </div>
           <button

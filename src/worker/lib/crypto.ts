@@ -4,19 +4,26 @@ import type { Env } from '../env';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-export function toBase64Url(bytes: Uint8Array): string {
+export function toBase64(bytes: Uint8Array): string {
   let s = '';
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return btoa(s);
+}
+
+export function fromBase64(input: string): Uint8Array {
+  const bin = atob(input.replace(/\s+/g, ''));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function toBase64Url(bytes: Uint8Array): string {
+  return toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 export function fromBase64Url(input: string): Uint8Array {
   const text = input.replace(/=+$/, '');
-  const b64 = text.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((text.length + 3) % 4);
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
+  return fromBase64(text.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((text.length + 3) % 4));
 }
 
 export function randomBytes(n: number): Uint8Array {
@@ -200,4 +207,23 @@ export async function verifyPortalAssertion(env: Env, token: string, expectedSco
   if (typeof p.jti !== 'string' || !/^[A-Za-z0-9_-]{20,100}$/.test(p.jti)) throw new Error('Invalid assertion identifier.');
   if (p.scope !== expectedScope || typeof p.email !== 'string' || p.email.length > 320 || typeof p.name !== 'string' || p.name.length > 120) throw new Error('Invalid assertion claims.');
   return p as unknown as PortalAssertion;
+}
+
+export function portalAssertionErrorMessage(err: unknown, actor: 'administrator' | 'mail' = 'administrator'): string {
+  const msg = err instanceof Error ? err.message : '';
+  if (msg.includes('not configured')) {
+    return 'Worker Portal SSO variables are missing (PORTAL_SSO_PUBLIC_KEY / PORTAL_SSO_ISSUER / PORTAL_SSO_AUDIENCE).';
+  }
+  if (msg.includes('PORTAL_SSO_PUBLIC_KEY is invalid')) {
+    return 'Worker PORTAL_SSO_PUBLIC_KEY is invalid or malformed.';
+  }
+  if (msg.includes('signature')) {
+    return 'Assertion signature failed: Worker PORTAL_SSO_PUBLIC_KEY does not match Portal OPENINBOX_SSO_PRIVATE_KEY.';
+  }
+  if (msg.includes('issuer or audience')) {
+    return 'Assertion issuer or audience mismatch: verify PORTAL_SSO_ISSUER matches Portal PORTAL_URL and PORTAL_SSO_AUDIENCE matches OPENINBOX_SSO_AUDIENCE.';
+  }
+  return actor === 'administrator'
+    ? 'The Portal administrator assertion is expired or invalid.'
+    : 'The Portal mail assertion is expired or invalid.';
 }

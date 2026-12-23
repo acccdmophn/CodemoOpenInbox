@@ -42,6 +42,8 @@ import { ingest } from '../services/inbound';
 import { senderLogoSvg, withSenderLogos } from '../services/sender-logos';
 import { sendSystemReply } from '../services/send';
 import { isValidAddress, normalizeAddress, singleLine } from '../mail/address';
+import { listSentEmailLogs } from '../services/retention';
+import { SENT_MAIL_RETENTION_DAYS } from '../../shared/constants';
 
 export const mail = new Hono<AppBindings>();
 
@@ -110,6 +112,12 @@ mail.get('/threads', async (c) => {
   if (![...FOLDERS, 'label', 'scheduled', 'assigned'].includes(view)) throw badRequest('Unknown view.');
   const labelId = c.req.query('label') ? Number(c.req.query('label')) : undefined;
   return c.json(await listThreads(c.env.DB, { mailboxIds, view, labelId, userId: currentUser(c).id, cursor: c.req.query('cursor') }));
+});
+
+mail.get('/sent-logs', async (c) => {
+  const mailboxIds = await mailboxScope(c, c.req.query('mailbox'));
+  const logs = await listSentEmailLogs(c.env.DB, mailboxIds, { q: c.req.query('q') ?? '' });
+  return c.json({ retentionDays: SENT_MAIL_RETENTION_DAYS, logs });
 });
 
 // How many conversations a whole view holds, for "Select all 1,240 conversations".

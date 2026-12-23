@@ -10,6 +10,7 @@ import type { Address } from '../mail/address';
 import { THREAD_FOLDERS, type Folder } from '../../shared/constants';
 import { ftsExpression, hasTextQuery, parseSearch } from '../../shared/search';
 import { bumpState } from './mailboxes';
+import { archiveSentTitlesBeforeDelete } from './retention';
 
 export interface ThreadRow {
   id: number;
@@ -492,6 +493,7 @@ export async function applyThreadAction(
       stmts.push(db.prepare(`UPDATE threads SET assigned_to = ?, updated_at = ? WHERE id IN ${inList}`).bind(opts.userId ?? null, now, ...ids));
       break;
     case 'delete': {
+      await archiveSentTitlesBeforeDelete(db, ids, 'deleted', now);
       const raws = await all<{ raw_key: string; raw_store: 'd1' | 'r2' }>(
         db,
         `SELECT raw_key, raw_store FROM messages WHERE thread_id IN ${inList} AND raw_key IS NOT NULL`,

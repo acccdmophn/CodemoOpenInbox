@@ -100,13 +100,12 @@ export async function inspectPortalAccountAccess(
   if (!response.ok) return { allowed: false, reason: `introspection_http_${response.status}` }; // Fail closed if the Portal cannot confirm access.
   try {
     const result = await response.json() as { allowed?: unknown; mailboxAddresses?: unknown };
-    allowed = result.allowed === true;
     if (Array.isArray(result.mailboxAddresses) && result.mailboxAddresses.every((address) => typeof address === 'string')) {
       mailboxAddresses = (result.mailboxAddresses as string[]).map((address) => address.toLowerCase()).sort();
+      allowed = result.allowed === true && mailboxAddresses.length > 0;
     } else {
       allowed = false;
     }
-    if (mailboxAddresses.length === 0) allowed = false;
   } catch {
     return { allowed: false, reason: 'introspection_invalid_json' };
   }
@@ -166,6 +165,9 @@ export async function createSession(c: Context<AppBindings>, userId: number, mfa
     path: '/',
     maxAge: Math.max(0, Math.floor((expiresAt - now) / 1000)),
   });
+  // Mint/synchronize the CSRF cookie whenever a browser session begins so immediate mutations
+  // never fail with a missing or stale session token.
+  ensureCsrfCookie(c);
 }
 
 export async function loadSession(c: Context<AppBindings>): Promise<{ user: SessionUser; session: SessionInfo } | null> {
@@ -181,7 +183,9 @@ export async function loadSession(c: Context<AppBindings>): Promise<{ user: Sess
     .first<SessionRow>();
   const now = Date.now();
   if (!row || row.expires_at < now || (row.absolute_expires_at !== null && row.absolute_expires_at < now) || row.status !== 'active') return null;
-  if (row.auth_source === 'portal' && (!row.portal_user_id || !(await portalAccountAllowed(c, row.portal_user_id)))) {
+  // Direct browser sessions on the Worker are blocked for Portal-managed accounts to reduce
+  // credential/cookie surface; Portal members read & send exclusively via signed Portal API calls.
+  if (row.auth_source === 'portal') {
     await c.env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(id).run();
     return null;
   }
@@ -220,8 +224,8 @@ export function ensureCsrfCookie(c: Context<AppBindings>): string {
   let token = getCookie(c, CSRF_COOKIE);
   if (!token || token.length < 16 || token.length > 100) {
     token = randomToken(18);
-    // Readable by the app's JavaScript (double-submit pattern), never sent cross-site.
-    setCookie(c, CSRF_COOKIE, token, { httpOnly: false, secure: secure(c), sameSite: 'Strict', path: '/', maxAge: 365 * 86_400 });
+    // Readable by same-origin JS (double-submit pattern); Lax matches oi_session on top-level navigation.
+    setCookie(c, CSRF_COOKIE, token, { httpOnly: false, secure: secure(c), sameSite: 'Lax', path: '/', maxAge: 365 * 86_400 });
   }
   return token;
 }

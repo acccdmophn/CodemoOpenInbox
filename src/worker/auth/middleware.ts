@@ -9,10 +9,9 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 // CSRF: state-changing requests must come from this origin and echo the CSRF cookie in a header
 // (double submit). Webhooks are exempt; they are authenticated by signatures or secret URLs.
 export const csrfProtection: MiddlewareHandler<AppBindings> = async (c, next) => {
-  // This single cross-origin POST is authenticated by an ES256 Portal assertion with exact-origin,
-  // audience, expiry, and one-time-use checks in the handler. All ordinary mutations still need
-  // the same-origin double-submit CSRF token below.
-  if (c.req.path === '/api/auth/portal-sso' || c.req.path.startsWith('/api/portal/admin/') || c.req.path === '/api/portal/logout' || c.req.path === '/api/portal/restore') return next();
+  // All /api/portal/* bridge routes authenticate with single-use ES256 Authorization: Bearer
+  // assertions rather than browser session cookies, so cookie CSRF tokens do not apply.
+  if (c.req.path === '/api/auth/portal-sso' || c.req.path.startsWith('/api/portal/')) return next();
   if (SAFE_METHODS.has(c.req.method) || c.req.path.startsWith('/api/webhooks/')) return next();
   const origin = c.req.header('origin');
   const self = new URL(c.req.url).origin;

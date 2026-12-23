@@ -4,7 +4,18 @@
 //   -> send with our own Message-ID, also appended to References -> archive the sent .eml and store
 //   the provider message ID, or mark failed (retryable failures retry from cron with backoff).
 import type { Env } from '../env';
-import { PROVIDER_INFO } from '../../shared/constants';
+import {
+  MAX_PORTAL_ATTACHMENT_BYTES,
+  MAX_PORTAL_ATTACHMENTS_COUNT,
+  MAX_PORTAL_HTML_BYTES,
+  MAX_PORTAL_TEXT_BYTES,
+  MAX_PORTAL_TOTAL_ATTACHMENTS_BYTES,
+  MAX_RECIPIENTS_PER_MESSAGE,
+  MAX_SUBJECT_CHARS,
+  PROVIDER_INFO,
+  SENT_MAIL_RETENTION_DAYS,
+  UNSTARRED_MAIL_RETENTION_DAYS,
+} from '../../shared/constants';
 import { loadSettings, type AppSettings } from '../db/settings';
 import { all, first, placeholders, run } from '../db/db';
 import { newId } from '../lib/ids';
@@ -18,10 +29,10 @@ import { scan } from '../mail/scan';
 import { htmlToText, makeSnippet } from '../mail/html';
 import { buildReferences, newMessageId, normalizeSubject } from '../mail/threading';
 import { decodeAttachment } from '../mail/decode';
-import { activeStore, storeFor } from '../storage';
+import { activeStore, r2Store, storeFor } from '../storage';
 import { adapterFor, type ProviderRow } from '../providers';
 import { ProviderError, type OutgoingAttachment, type OutgoingMessage } from '../providers/types';
-import { fitBody } from './bodies';
+import { fitBody, utf8Length } from './bodies';
 import { quotaStmt, quotaUse, remaining } from './quota';
 import { counterStmt, dailyStatStmt } from './stats';
 import { bumpState } from './mailboxes';
@@ -61,17 +72,28 @@ interface MessageRow {
   sent_by: number | null;
 }
 
-function cleanList(list: Address[]): Address[] {
+function cleanRecipientsGrouped(toRaw: Address[], ccRaw: Address[], bccRaw: Address[]): { to: Address[]; cc: Address[]; bcc: Address[]; total: number } {
   const seen = new Set<string>();
-  const out: Address[] = [];
-  for (const a of list) {
-    const address = normalizeAddress(a.address ?? '');
-    if (!address || seen.has(address)) continue;
-    if (!isValidAddress(address)) throw badRequest(`${a.address} is not a valid email address.`);
-    seen.add(address);
-    out.push({ name: singleLine(a.name ?? '').trim().slice(0, 200), address });
+  const cleanGroup = (list: Address[]) => {
+    const out: Address[] = [];
+    for (const a of list) {
+      const address = normalizeAddress(a.address ?? '');
+      if (!address) continue;
+      if (!isValidAddress(address)) throw badRequest(`${a.address} is not a valid email address.`);
+      if (seen.has(address)) continue;
+      seen.add(address);
+      out.push({ name: singleLine(a.name ?? '').trim().slice(0, 200), address });
+    }
+    return out;
+  };
+  const to = cleanGroup(toRaw);
+  const cc = cleanGroup(ccRaw);
+  const bcc = cleanGroup(bccRaw);
+  const total = to.length + cc.length + bcc.length;
+  if (total > MAX_RECIPIENTS_PER_MESSAGE) {
+    throw badRequest(`Messages are limited to ${MAX_RECIPIENTS_PER_MESSAGE} recipients total across To, Cc, and Bcc.`);
   }
-  return out;
+  return { to, cc, bcc, total };
 }
 
 async function fromAddressFor(db: D1Database, mailboxId: number, from: string): Promise<{ address: string; displayName: string }> {
@@ -94,15 +116,20 @@ export interface DraftResult {
 export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput, draftId?: number): Promise<DraftResult> {
   const db = env.DB;
   const from = await fromAddressFor(db, input.mailboxId, input.from);
-  const to = cleanList(input.to);
-  const cc = cleanList(input.cc);
-  const bcc = cleanList(input.bcc);
-  const subject = input.subject.replace(/[\r\n]+/g, ' ').trim().slice(0, 900);
+  const { to, cc, bcc } = cleanRecipientsGrouped(input.to, input.cc, input.bcc);
+  const subject = input.subject.replace(/[\r\n]+/g, ' ').trim().slice(0, MAX_SUBJECT_CHARS);
   const html = input.html ?? '';
   const text = input.text ?? htmlToText(html);
+  if (utf8Length(html) > MAX_PORTAL_HTML_BYTES || utf8Length(text) > MAX_PORTAL_TEXT_BYTES) {
+    throw badRequest('Message content exceeds the allowed size limit.');
+  }
   const now = Date.now();
   const body = fitBody({ subject, fromText: `${from.displayName} ${from.address}`, toText: [...to, ...cc].map((a) => `${a.name} ${a.address}`).join(', '), text, html, headers: [] });
   if (body.truncated) throw badRequest('This message is too long to save.');
+  const totalAttachments = (input.attachmentIds?.length ?? 0) + (input.uploadIds?.length ?? 0);
+  if (totalAttachments > MAX_PORTAL_ATTACHMENTS_COUNT) {
+    throw badRequest(`You can attach up to ${MAX_PORTAL_ATTACHMENTS_COUNT} files per message.`);
+  }
   const stmts: D1PreparedStatement[] = [];
   let id = draftId;
   let threadId: number;
@@ -110,11 +137,13 @@ export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput
   if (id) {
     const existing = await first<{ thread_id: number; status: string; mailbox_id: number }>(db, 'SELECT thread_id, status, mailbox_id FROM messages WHERE id = ?', id);
     if (!existing || existing.mailbox_id !== input.mailboxId) throw notFound('Draft not found.');
-    if (existing.status !== 'draft') throw badRequest('This message has already been sent.');
+    if (existing.status !== 'draft' && existing.status !== 'failed') {
+      throw badRequest('This message has already been sent.');
+    }
     threadId = existing.thread_id;
     stmts.push(
       db
-        .prepare('UPDATE messages SET from_addr = ?, from_name = ?, to_addrs = ?, cc_addrs = ?, bcc_addrs = ?, subject = ?, snippet = ?, sent_at = ? WHERE id = ?')
+        .prepare("UPDATE messages SET status = 'draft', error = NULL, send_at = NULL, from_addr = ?, from_name = ?, to_addrs = ?, cc_addrs = ?, bcc_addrs = ?, subject = ?, snippet = ?, sent_at = ? WHERE id = ?")
         .bind(from.address, from.displayName, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(bcc), subject, makeSnippet(text), now, id),
       db.prepare('UPDATE message_bodies SET subject = ?, from_text = ?, to_text = ?, text = ?, html = ? WHERE message_id = ?').bind(body.subject, body.fromText, body.toText, body.text, body.html, id),
       db
@@ -244,20 +273,31 @@ export async function deleteDraft(env: Env, user: SessionUser, id: number): Prom
   }
 }
 
-// Queues a draft: sends now, or schedules it.
+// Queues a draft or retries a failed outgoing message: sends now, or schedules it.
 export async function sendDraft(env: Env, user: SessionUser, id: number, sendAt?: number | null): Promise<{ status: string; error?: string }> {
   const db = env.DB;
   const m = await first<MessageRow>(db, 'SELECT * FROM messages WHERE id = ?', id);
-  if (!m || m.status !== 'draft') throw notFound('Draft not found.');
+  if (!m || (m.status !== 'draft' && m.status !== 'failed')) throw notFound('Draft not found.');
   const access = await first<{ can_send: number }>(db, 'SELECT can_send FROM mailbox_members WHERE mailbox_id = ? AND user_id = ?', m.mailbox_id, user.id);
   if (!access) throw notFound('Draft not found.');
   if (!access.can_send) throw new HttpError(403, 'forbidden', 'You can read this mailbox but not send from it.');
   const recipients = [...parseJson<Address[]>(m.to_addrs, []), ...parseJson<Address[]>(m.cc_addrs, []), ...parseJson<Address[]>(m.bcc_addrs, [])];
   if (!recipients.length) throw badRequest('Add at least one recipient.');
+  if (recipients.length > MAX_RECIPIENTS_PER_MESSAGE) {
+    throw badRequest(`Messages are limited to ${MAX_RECIPIENTS_PER_MESSAGE} recipients total.`);
+  }
+  const bodyRow = await first<{ text: string; html: string | null }>(db, 'SELECT text, html FROM message_bodies WHERE message_id = ?', id);
+  const attCount = (await first<{ n: number }>(db, 'SELECT COUNT(*) AS n FROM attachments WHERE message_id = ?', id))?.n ?? 0;
+  const hasContent = Boolean(m.subject.trim() || bodyRow?.text?.trim() || htmlToText(bodyRow?.html ?? '').trim() || attCount > 0);
+  if (!hasContent) {
+    throw badRequest('Add a subject, message body, or attachment before sending.');
+  }
   if (sendAt && sendAt > Date.now() + MINUTE) {
     await db.batch([
-      db.prepare("UPDATE messages SET status = 'scheduled', send_at = ?, sent_by = ? WHERE id = ?").bind(sendAt, user.id, id),
-      db.prepare('UPDATE threads SET draft_count = MAX(draft_count - 1, 0), message_count = message_count + 1, updated_at = ? WHERE id = ?').bind(Date.now(), m.thread_id),
+      db.prepare("UPDATE messages SET status = 'scheduled', error = NULL, send_at = ?, sent_by = ? WHERE id = ?").bind(sendAt, user.id, id),
+      ...(m.status === 'draft'
+        ? [db.prepare('UPDATE threads SET draft_count = MAX(draft_count - 1, 0), message_count = message_count + 1, updated_at = ? WHERE id = ?').bind(Date.now(), m.thread_id)]
+        : []),
       bumpState(db, m.mailbox_id),
     ]);
     return { status: 'scheduled' };
@@ -292,8 +332,15 @@ export async function retryMessage(env: Env, user: SessionUser | null, id: numbe
 }
 
 async function providerCandidates(db: D1Database, fromDomain: string): Promise<ProviderRow[]> {
-  const domain = await first<{ id: number; provider_id: number | null }>(db, 'SELECT id, provider_id FROM domains WHERE name = ?', fromDomain);
+  const domain = await first<{ id: number; provider_id: number | null; status: string }>(
+    db,
+    'SELECT id, provider_id, status FROM domains WHERE name = ?',
+    fromDomain,
+  );
   if (!domain) throw new HttpError(409, 'unknown_domain', `${fromDomain} is not a connected domain.`);
+  if (domain.status !== 'active') {
+    throw new HttpError(409, 'domain_disabled', `${fromDomain} is currently disabled. Enable the domain before sending.`);
+  }
   const rows = await all<ProviderRow & { pd_status: string | null; used_today: number }>(
     db,
     `SELECT p.*, pd.status AS pd_status, COALESCE(q.count, 0) AS used_today
@@ -403,6 +450,16 @@ export async function deliver(env: Env, settings: AppSettings, id: number): Prom
     // Outbound messages keep extra headers (e.g. Auto-Submitted) in message_bodies.headers.
     const extraHeaders = Object.fromEntries(parseJson<[string, string][]>(body?.headers, []));
     const attachments = await loadAttachments(env, settings, id);
+    if (attachments.length > MAX_PORTAL_ATTACHMENTS_COUNT) {
+      return await fail(`Messages are limited to ${MAX_PORTAL_ATTACHMENTS_COUNT} attachments.`, false);
+    }
+    const totalAttachmentBytes = attachments.reduce((sum, a) => sum + a.att.content.byteLength, 0);
+    if (totalAttachmentBytes > MAX_PORTAL_TOTAL_ATTACHMENTS_BYTES) {
+      return await fail(
+        `Total attachments (${Math.round(totalAttachmentBytes / 1024 / 1024)} MB) exceed the ${Math.round(MAX_PORTAL_TOTAL_ATTACHMENTS_BYTES / 1024 / 1024)} MB sending limit.`,
+        false,
+      );
+    }
     const refs = (before.refs ?? '').split(' ').filter(Boolean);
     const from = { name: before.from_name, address: before.from_addr };
     const messageId = before.message_id ?? newMessageId(domainOf(from.address));
@@ -506,6 +563,7 @@ async function recordSent(
   ];
   const thread = await first<{ participants: string }>(db, 'SELECT participants FROM threads WHERE id = ?', m.thread_id);
   const participants = mergeParticipants(parseJson<Address[]>(thread?.participants, []), { name: m.from_name, address: m.from_addr });
+  const title = m.subject.replace(/[\r\n]+/g, ' ').trim() || '(No subject)';
   stmts.push(
     db
       .prepare(
@@ -513,6 +571,20 @@ async function recordSent(
            participants = ?, has_attachments = MAX(has_attachments, ?), updated_at = ? WHERE id = ?`,
       )
       .bind(wasDraft ? 1 : 0, wasDraft ? 1 : 0, now, now, JSON.stringify(participants), attachments.length ? 1 : 0, now, m.thread_id),
+    db
+      .prepare(
+        `INSERT INTO sent_email_logs (id, mailbox_id, thread_id, message_id, title, from_addr, to_addrs, cc_addrs, sent_at, purged_at, retention_days, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 30, 'active', ?)
+         ON CONFLICT (message_id) DO UPDATE SET
+           title = excluded.title,
+           from_addr = excluded.from_addr,
+           to_addrs = excluded.to_addrs,
+           cc_addrs = excluded.cc_addrs,
+           sent_at = excluded.sent_at,
+           purged_at = NULL,
+           status = 'active'`,
+      )
+      .bind(newId(), m.mailbox_id, m.thread_id, m.id, title, m.from_addr, m.to_addrs, m.cc_addrs, now, now),
     quotaStmt(db, provider.id, Math.max(1, recipients.length)),
     dailyStatStmt(db, m.mailbox_id, 'sent'),
     counterStmt(db, 'sent', 1),
@@ -599,4 +671,90 @@ export async function sendSystemReply(
     db.prepare('UPDATE threads SET draft_count = draft_count + 1 WHERE id = ?').bind(input.threadId),
   ]);
   await deliver(env, settings, id);
+}
+
+export async function sendLimitsSummary(env: Env, user: SessionUser) {
+  const db = env.DB;
+  const settings = await loadSettings(db);
+  const attachmentsEnabled = settings.storageMode === 'r2' && Boolean(await r2Store(env, settings));
+
+  const memberBoxes = await all<{ id: number; address: string; can_send: number; domain_id: number; domain_name: string; domain_status: string; preferred_provider_id: number | null }>(
+    db,
+    `SELECT m.id, m.address, mm.can_send, d.id AS domain_id, d.name AS domain_name, d.status AS domain_status, d.provider_id AS preferred_provider_id
+       FROM mailbox_members mm
+       JOIN mailboxes m ON m.id = mm.mailbox_id
+       JOIN domains d ON d.id = m.domain_id
+      WHERE mm.user_id = ?
+      ORDER BY m.address`,
+    user.id,
+  );
+
+  const providers = await all<ProviderRow>(db, 'SELECT * FROM providers ORDER BY is_default DESC, priority ASC, created_at ASC');
+  const domainLinks = await all<{ provider_id: number; domain_id: number; status: string }>(
+    db,
+    'SELECT provider_id, domain_id, status FROM provider_domains',
+  );
+  const usageByProvider = new Map<number, { remaining: number | null; dailyLimit: number | null; monthlyLimit: number | null }>();
+  for (const p of providers) {
+    const q = await quotaUse(db, p);
+    usageByProvider.set(p.id, {
+      remaining: remaining(q),
+      dailyLimit: q.dailyLimit,
+      monthlyLimit: q.monthlyLimit,
+    });
+  }
+
+  const mailboxes = memberBoxes.map((box) => {
+    const blockers: string[] = [];
+    if (!box.can_send) blockers.push('Read-only mailbox: administrator has disabled sending from this address.');
+    if (box.domain_status !== 'active') blockers.push(`${box.domain_name} is disabled in domain settings.`);
+    if (!providers.length) blockers.push('No sending API provider connected yet.');
+
+    const usable = providers.filter((p) => {
+      if (!PROVIDER_INFO[p.type].hasDomainApi) return true;
+      return domainLinks.some((l) => l.provider_id === p.id && l.domain_id === box.domain_id && l.status === 'verified');
+    });
+    if (providers.length > 0 && usable.length === 0) {
+      blockers.push(`${box.domain_name} is not verified with an active sending provider.`);
+    }
+
+    const withRoom = usable.filter((p) => {
+      const u = usageByProvider.get(p.id);
+      return u?.remaining === null || (u?.remaining ?? 0) > 0;
+    });
+    if (usable.length > 0 && withRoom.length === 0) {
+      blockers.push('All sending providers for this domain have reached today’s or this month’s send quota.');
+    }
+
+    const unlimited = withRoom.some((p) => usageByProvider.get(p.id)?.remaining === null);
+    const remainingTotal = unlimited
+      ? null
+      : withRoom.reduce((sum, p) => sum + (usageByProvider.get(p.id)?.remaining ?? 0), 0);
+
+    return {
+      mailboxId: box.id,
+      address: box.address,
+      domain: box.domain_name,
+      canSend: Boolean(box.can_send),
+      domainActive: box.domain_status === 'active',
+      providerReady: withRoom.length > 0,
+      remainingQuota: remainingTotal,
+      blockers,
+    };
+  });
+
+  return {
+    limits: {
+      maxRecipients: MAX_RECIPIENTS_PER_MESSAGE,
+      maxAttachmentBytes: MAX_PORTAL_ATTACHMENT_BYTES,
+      maxTotalAttachmentBytes: MAX_PORTAL_TOTAL_ATTACHMENTS_BYTES,
+      maxAttachmentsCount: MAX_PORTAL_ATTACHMENTS_COUNT,
+      maxHtmlBytes: MAX_PORTAL_HTML_BYTES,
+      maxSubjectChars: MAX_SUBJECT_CHARS,
+      sentRetentionDays: SENT_MAIL_RETENTION_DAYS,
+      inboxRetentionDays: UNSTARRED_MAIL_RETENTION_DAYS,
+    },
+    attachmentsEnabled,
+    mailboxes,
+  };
 }

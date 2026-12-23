@@ -30,7 +30,7 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
-export async function api<T = unknown>(path: string, opts: RequestOptions = {}): Promise<T> {
+export async function api<T = unknown>(path: string, opts: RequestOptions = {}, retriedCsrf = false): Promise<T> {
   const method = opts.method ?? (opts.body !== undefined || opts.raw !== undefined ? 'POST' : 'GET');
   const headers: Record<string, string> = { ...(opts.headers ?? {}) };
   if (method !== 'GET') headers['X-CSRF-Token'] = csrfToken();
@@ -48,6 +48,10 @@ export async function api<T = unknown>(path: string, opts: RequestOptions = {}):
       payload = await res.json();
     } catch {
       // not JSON
+    }
+    if (res.status === 403 && payload.error?.code === 'csrf' && !retriedCsrf && method !== 'GET') {
+      await fetch('/api/auth/session', { credentials: 'same-origin' }).catch(() => undefined);
+      if (csrfToken()) return api<T>(path, opts, true);
     }
     const err = new ApiError(res.status, payload.error?.code ?? 'error', payload.error?.message ?? `Request failed (${res.status})`, payload.error?.details);
     for (const l of listeners) l(err);

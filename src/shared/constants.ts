@@ -21,6 +21,20 @@ export const FREE_LIMITS = {
 // most 1.9 MB as UTF-8, under D1's 2 MB value limit.
 export const RAW_D1_MAX_BYTES = 950_000;
 
+export const UNSTARRED_MAIL_RETENTION_DAYS = 16;
+export const SENT_MAIL_RETENTION_DAYS = 30;
+
+// Sending guardrails shared across Worker validation and Portal compose UX:
+// - 50 recipients matches Resend's hard per-email API cap cleanly across providers.
+// - 2.5 MB per raw attachment keeps base64-encoded JSON uploads (~3.35 MB) safely under Vercel's 4.5 MB limit.
+export const MAX_RECIPIENTS_PER_MESSAGE = 50;
+export const MAX_PORTAL_ATTACHMENT_BYTES = 2_500_000;
+export const MAX_PORTAL_TOTAL_ATTACHMENTS_BYTES = 15_000_000;
+export const MAX_PORTAL_ATTACHMENTS_COUNT = 10;
+export const MAX_PORTAL_HTML_BYTES = 1_200_000;
+export const MAX_PORTAL_TEXT_BYTES = 350_000;
+export const MAX_SUBJECT_CHARS = 900;
+
 export const DEFAULT_SETTINGS = {
   maxInboundMb: 25,
   trashRetentionDays: 30,
