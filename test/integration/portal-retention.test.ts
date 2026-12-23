@@ -484,7 +484,7 @@ describe('portal mail bridge and 30-day sent retention title logs', () => {
     expect(sendRes.status).toBe(200);
     expect(((await sendRes.json()) as { status: string }).status).toBe('sent');
 
-    // Overwrite the stale provider key in-place without needing old key
+    // Overwrite the stale provider key in-place without needing old key; auto-syncs domain verification
     const fixProviderRes = await portalClient.request(
       'PATCH',
       `/api/portal/admin/providers/${firstProviderId}`,
@@ -492,6 +492,19 @@ describe('portal mail bridge and 30-day sent retention title logs', () => {
       { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}` },
     );
     expect(fixProviderRes.status).toBe(200);
+    const fixProviderBody = (await fixProviderRes.json()) as { ok: boolean; domains: Array<{ name: string; status: string }> };
+    expect(fixProviderBody.ok).toBe(true);
+    expect(Array.isArray(fixProviderBody.domains)).toBe(true);
+
+    // Explicit confirm endpoint verifies domain readiness (useful for restricted sending-only Resend keys)
+    const confirmDomainRes = await portalClient.request(
+      'POST',
+      `/api/portal/admin/providers/${firstProviderId}/domains/${domains[0].id}/confirm`,
+      undefined,
+      { Authorization: `Bearer ${await signPortalJwt(keys.privateKey, { sub: portalUserId, email: 'admin@portal.test', name: 'Portal Admin', scope: 'openinbox:admin' })}` },
+    );
+    expect(confirmDomainRes.status).toBe(200);
+    expect(((await confirmDomainRes.json()) as { status: string }).status).toBe('verified');
 
     // Reset remaining unreadable R2 lock so instance encryption health recovers cleanly
     const resetRes = await portalClient.request('POST', '/api/portal/admin/encryption/reset-stale', undefined, {

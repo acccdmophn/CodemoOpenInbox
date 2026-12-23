@@ -39,9 +39,9 @@ function providerError(e: unknown): ProviderError {
   const failed = (message: string) => new ProviderError(message, retryable, e.status, code ? String(code) : undefined);
   switch (code) {
     case 10101:
-      return failed('Cloudflare rejected the API token. Reconnect it in Integrations > Cloudflare.');
+      return failed('Cloudflare rejected the API token. Reconnect it in OpenInbox controls -> Settings.');
     case 10102:
-      return failed('The Cloudflare API token needs the Email Sending permission. Recreate it from Integrations > Cloudflare.');
+      return failed('The Cloudflare API token needs the Email Sending permission. Recreate the token and save it in OpenInbox controls -> Settings.');
     case 10105:
       return failed('Cloudflare Email Sending requires the Workers Paid plan on this account.');
     case 10200:

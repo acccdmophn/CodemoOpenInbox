@@ -76,7 +76,7 @@ export async function requireCf(env: Env, settings: AppSettings): Promise<Cloudf
     }
     throw err;
   }
-  if (!cf) throw new HttpError(409, 'no_cf_token', 'Connect a Cloudflare API token first (Integrations > Cloudflare).');
+  if (!cf) throw new HttpError(409, 'no_cf_token', 'Connect a Cloudflare API token first in OpenInbox controls -> Settings.');
   return cf;
 }
 

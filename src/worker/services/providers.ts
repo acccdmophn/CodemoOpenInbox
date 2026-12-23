@@ -240,13 +240,27 @@ export async function setupSendingDomain(env: Env, settings: AppSettings, provid
   try {
     setup = await adapter.addDomain(d.name);
   } catch (e) {
-    await saveProviderDomain(env.DB, p.id, d.id, { externalId: null, status: 'failed', records: [] }, errorMessage(e));
-    throw e;
+    const errText = errorMessage(e);
+    const restrictedNote =
+      p.type === 'resend' && /restricted/i.test(errText)
+        ? `This Resend API key is sending-only and cannot query /domains. Verify ${d.name} in Resend dashboard, then click Mark verified in OpenInbox controls -> APIs & Rotation.`
+        : errText;
+    await saveProviderDomain(env.DB, p.id, d.id, { externalId: null, status: 'failed', records: [] }, restrictedNote);
+    throw new HttpError(400, 'domain_setup_failed', restrictedNote);
   }
   let dns: AppliedRecord[] = [];
+  let cfNote: string | null = null;
   if (setup.records.length) {
-    const cf = await cfFromEnv(env, settings);
-    if (cf) dns = await applyRecords(cf, d.zone_id, d.name, setup.records);
+    try {
+      const cf = await cfFromEnv(env, settings);
+      if (cf) dns = await applyRecords(cf, d.zone_id, d.name, setup.records);
+      else cfNote = 'Cloudflare API token is not connected; add DNS records manually or reconnect token in Settings.';
+    } catch (cfErr) {
+      // Never block recording a verified domain if Cloudflare token decryption/lookup fails.
+      cfNote = isEncryptionKeyError(cfErr)
+        ? 'Cloudflare API token could not be decrypted; replace it in OpenInbox controls -> Settings to sync DNS automatically.'
+        : `Cloudflare DNS sync skipped: ${errorMessage(cfErr)}`;
+    }
   }
   // Ask for verification right away; DNS on Cloudflare is usually live within seconds.
   try {
@@ -255,9 +269,64 @@ export async function setupSendingDomain(env: Env, settings: AppSettings, provid
     // keep the addDomain status
   }
   const failed = dns.filter((r) => !r.ok);
-  const message = failed.length ? failed.map((f) => `${f.name}: ${f.message}`).join('; ') : setup.message;
+  const message =
+    failed.length
+      ? failed.map((f) => `${f.name}: ${f.message}`).join('; ')
+      : setup.status !== 'verified' && cfNote
+        ? cfNote
+        : setup.message;
   await saveProviderDomain(env.DB, p.id, d.id, setup, message ?? null);
   return { status: setup.status, records: setup.records, dns, message };
+}
+
+export async function syncProviderDomainsForProvider(
+  env: Env,
+  settings: AppSettings,
+  providerId: number,
+  providerType: ProviderType,
+): Promise<Array<{ domainId: number; name: string; status: string; message?: string }>> {
+  const results: Array<{ domainId: number; name: string; status: string; message?: string }> = [];
+  if (!PROVIDER_INFO[providerType].hasDomainApi) return results;
+  const domains = await all<{ id: number; name: string }>(
+    env.DB,
+    "SELECT id, name FROM domains WHERE status != 'disabled' ORDER BY name",
+  );
+  for (const domain of domains) {
+    try {
+      const setup = await setupSendingDomain(env, settings, providerId, domain.id);
+      results.push({ domainId: domain.id, name: domain.name, status: setup.status, message: setup.message });
+    } catch (err) {
+      results.push({ domainId: domain.id, name: domain.name, status: 'failed', message: errorMessage(err) });
+    }
+  }
+  return results;
+}
+
+export async function confirmProviderDomainVerified(env: Env, providerId: number, domainId: number): Promise<DomainSyncResult> {
+  const p = await getProvider(env.DB, providerId);
+  const d = await first<{ id: number; name: string }>(env.DB, 'SELECT id, name FROM domains WHERE id = ?', domainId);
+  if (!d) throw notFound('Domain not found.');
+  // Ensure the provider key itself decrypts & validates before confirming domain readiness.
+  const adapter = await adapterFor(env, p);
+  await adapter.validate();
+  let setup: DomainSetup = {
+    externalId: null,
+    status: 'verified',
+    records: [],
+    message: 'Confirmed as verified by Portal administrator.',
+  };
+  if (PROVIDER_INFO[p.type].hasDomainApi) {
+    try {
+      const live = await adapter.checkDomain(d.name, null);
+      if (live.status === 'verified') {
+        setup = live;
+      }
+    } catch {
+      // Sending-only restricted keys cannot inspect /domains; keep manual admin confirmation.
+    }
+  }
+  await saveProviderDomain(env.DB, p.id, d.id, { ...setup, status: 'verified' }, setup.message ?? 'Confirmed by Portal administrator.');
+  return { status: 'verified', records: setup.records, dns: [], message: setup.message };
 }
 
 export async function checkSendingDomain(env: Env, providerId: number, domainId: number): Promise<DomainSyncResult> {

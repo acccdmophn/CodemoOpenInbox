@@ -13,9 +13,8 @@ import { newId } from '../lib/ids';
 import { auditStmt } from '../services/audit';
 import { clientIp } from '../auth/middleware';
 import { consumePortalJti } from '../services/portalAuth';
-import { PROVIDER_INFO } from '../../shared/constants';
 import { addDomainSchema, aliasSchema, appDomainSchema, blockSchema, createMailboxSchema, destinationSchema, domainPatchSchema, logoUrlSchema, providerPatchSchema, providerSchema, r2Schema, senderLogoSchema, settingsSchema, setupTokenSchema, updateMailboxSchema } from '../../shared/schemas';
-import { connectProvider, deleteProvider, listProviders, testProvider, updateProvider, setupSendingDomain, checkSendingDomain } from '../services/providers';
+import { connectProvider, confirmProviderDomainVerified, deleteProvider, getProvider, listProviders, syncProviderDomainsForProvider, testProvider, updateProvider, setupSendingDomain, checkSendingDomain } from '../services/providers';
 import { loadSettings, saveSettings, type AppSettings } from '../db/settings';
 import { all, run } from '../db/db';
 import { addAlias, getMailbox, listMailboxesAdmin, createMailbox, deleteMailbox, mailboxSettings, removeAlias, updateMailbox } from '../services/mailboxes';
@@ -459,7 +458,26 @@ portal.post('/admin/storage/bucket', async (c) => {
   await auditStmt(c.env.DB, { action: 'portal.storage_bucket_created', target: name, details: { actorPortalUserId: actor.sub }, ip: clientIp(c) }).run();
   return c.json({ bucket: name });
 });
-portal.post('/admin/storage/r2', async (c) => { const actor = await adminAssertion(c); const settings = await loadSettings(c.env.DB); if (!settings.cfAccountId) throw conflict('Connect and detect the Cloudflare account before configuring R2.'); const input = await body(c, r2Schema); const config: R2Config = { accountId: settings.cfAccountId, bucket: input.bucket, accessKeyId: input.accessKeyId, secretAccessKey: input.secretAccessKey }; try { await new R2S3Store(config).selfTest(); } catch (e) { throw new HttpError(400, 'r2_test_failed', `R2 test failed: ${errorMessage(e)}`); } await saveSettings(c.env.DB, { r2Enc: await encryptJson(c.env, config), storageMode: 'r2' }); await auditStmt(c.env.DB, { action: 'portal.storage_r2_enabled', target: input.bucket, details: { actorPortalUserId: actor.sub }, ip: clientIp(c) }).run(); return c.json({ ok: true }); });
+portal.post('/admin/storage/r2', async (c) => {
+  const actor = await adminAssertion(c);
+  const settings = await loadSettings(c.env.DB);
+  const input = await body(c, r2Schema);
+  const accountId = input.accountId?.trim() || settings.cfAccountId;
+  if (!accountId) throw conflict('Enter your Cloudflare Account ID or connect Cloudflare first.');
+  const config: R2Config = { accountId, bucket: input.bucket, accessKeyId: input.accessKeyId, secretAccessKey: input.secretAccessKey };
+  try {
+    await new R2S3Store(config).selfTest();
+  } catch (e) {
+    throw new HttpError(400, 'r2_test_failed', `R2 test failed: ${errorMessage(e)}`);
+  }
+  await saveSettings(c.env.DB, {
+    ...(settings.cfAccountId ? {} : { cfAccountId: accountId }),
+    r2Enc: await encryptJson(c.env, config),
+    storageMode: 'r2',
+  });
+  await auditStmt(c.env.DB, { action: 'portal.storage_r2_enabled', target: input.bucket, details: { actorPortalUserId: actor.sub }, ip: clientIp(c) }).run();
+  return c.json({ ok: true });
+});
 portal.post('/admin/storage/test', async (c) => { await adminAssertion(c); const s = await loadSettings(c.env.DB); if (!s.r2Enc) throw conflict('R2 is not configured.'); try { await new R2S3Store(JSON.parse(await (await import('../lib/crypto')).decrypt(c.env, s.r2Enc)) as R2Config).selfTest(); return c.json({ ok: true }); } catch (e) { return c.json({ ok: false, message: errorMessage(e) }); } });
 portal.post('/admin/storage/mode', async (c) => { const actor = await adminAssertion(c); const { mode } = await body(c, z.object({ mode: z.enum(['text', 'r2']) })); const s = await loadSettings(c.env.DB); if (mode === 'r2' && !s.r2Enc) throw conflict('Configure R2 before switching storage to R2.'); await saveSettings(c.env.DB, { storageMode: mode }); await auditStmt(c.env.DB, { action: 'portal.storage_mode', target: mode, details: { actorPortalUserId: actor.sub }, ip: clientIp(c) }).run(); return c.json({ ok: true }); });
 
@@ -475,18 +493,7 @@ portal.post('/admin/providers', async (c) => {
   const input = await body(c, providerSchema);
   const settings = await loadSettings(c.env.DB);
   const result = await connectProvider(c.env, settings, input);
-  const domainResults = [];
-  if (PROVIDER_INFO[input.type].hasDomainApi) {
-    const domains = await c.env.DB.prepare("SELECT id FROM domains WHERE status != 'disabled'").all<{ id: number }>();
-    for (const domain of domains.results) {
-      try {
-        const setup = await import('../services/providers').then(({ setupSendingDomain }) => setupSendingDomain(c.env, settings, result.id, domain.id));
-        domainResults.push({ domainId: domain.id, status: setup.status });
-      } catch {
-        domainResults.push({ domainId: domain.id, status: 'failed' });
-      }
-    }
-  }
+  const domainResults = await syncProviderDomainsForProvider(c.env, settings, result.id, input.type);
   await auditStmt(c.env.DB, { action: 'portal.provider_connected', target: input.type, details: { actorPortalUserId: actor.sub, providerId: result.id }, ip: clientIp(c) }).run();
   return c.json({ id: result.id, note: result.note, domains: domainResults });
 });
@@ -502,9 +509,16 @@ portal.patch('/admin/providers/:id', async (c) => {
   const actor = await adminAssertion(c);
   const id = Number(c.req.param('id'));
   if (!Number.isSafeInteger(id) || id < 1) throw new HttpError(400, 'invalid_id', 'Invalid provider ID.');
-  await updateProvider(c.env, id, await body(c, providerPatchSchema));
+  const patch = await body(c, providerPatchSchema);
+  await updateProvider(c.env, id, patch);
+  const settings = await loadSettings(c.env.DB);
+  const provider = await getProvider(c.env.DB, id);
+  const domains =
+    patch.config && Object.keys(patch.config).length > 0
+      ? await syncProviderDomainsForProvider(c.env, settings, id, provider.type)
+      : [];
   await auditStmt(c.env.DB, { action: 'portal.provider_updated', target: String(id), details: { actorPortalUserId: actor.sub }, ip: clientIp(c) }).run();
-  return c.json({ ok: true });
+  return c.json({ ok: true, domains });
 });
 
 portal.post('/admin/providers/:id/test', async (c) => {
@@ -531,6 +545,20 @@ portal.post('/admin/providers/:id/domains/:domainId', async (c) => {
 portal.post('/admin/providers/:id/domains/:domainId/check', async (c) => {
   await adminAssertion(c);
   return c.json(await checkSendingDomain(c.env, intId(c, 'id'), intId(c, 'domainId')));
+});
+
+portal.post('/admin/providers/:id/domains/:domainId/confirm', async (c) => {
+  const actor = await adminAssertion(c);
+  const providerId = intId(c, 'id');
+  const domainId = intId(c, 'domainId');
+  const res = await confirmProviderDomainVerified(c.env, providerId, domainId);
+  await auditStmt(c.env.DB, {
+    action: 'portal.provider_domain_confirmed',
+    target: `${providerId}:${domainId}`,
+    details: { actorPortalUserId: actor.sub },
+    ip: clientIp(c),
+  }).run();
+  return c.json(res);
 });
 
 // Mailflow, failures, suppressions, blocked senders, forwarding, and audit logs.

@@ -353,11 +353,11 @@ async function providerCandidates(db: D1Database, fromDomain: string): Promise<P
     dayKey(),
     domain.provider_id ?? -1,
   );
-  if (!rows.length) throw new HttpError(409, 'no_provider', 'Connect a sending provider first (Admin > Integrations).');
+  if (!rows.length) throw new HttpError(409, 'no_provider', 'Connect a sending API provider in OpenInbox controls -> APIs & Rotation first.');
   // Providers without a domain API (SMTP, Cloudflare) have nothing to verify here; the rest need
   // the domain verified with them.
   const usable = rows.filter((p) => !PROVIDER_INFO[p.type].hasDomainApi || p.pd_status === 'verified');
-  if (!usable.length) throw new HttpError(409, 'domain_not_verified', `${fromDomain} is not verified with a sending provider yet (Admin > Domains).`);
+  if (!usable.length) throw new HttpError(409, 'domain_not_verified', `${fromDomain} is not verified with an active sending provider yet. Verify it in OpenInbox controls -> APIs & Rotation.`);
   return domain.provider_id ? usable.filter((p) => p.id === domain.provider_id).concat(usable.filter((p) => p.id !== domain.provider_id)) : usable;
 }
 
@@ -704,7 +704,7 @@ export async function sendLimitsSummary(env: Env, user: SessionUser) {
     } catch (err) {
       attachmentsEnabled = false;
       storageError = isEncryptionKeyError(err)
-        ? 'R2 storage credentials cannot be decrypted with the current ENCRYPTION_KEY. Re-save R2 credentials in Admin > Storage or reset stale credentials.'
+        ? 'R2 storage credentials cannot be decrypted with the current ENCRYPTION_KEY. Replace R2 keys, switch to Text-only, or click Reset unreadable secrets in OpenInbox controls -> Settings.'
         : errorMessage(err);
     }
   }
@@ -728,9 +728,9 @@ export async function sendLimitsSummary(env: Env, user: SessionUser) {
     if (dec.ok) providers.push(p);
     else unreadableProviders.push(p.name);
   }
-  const domainLinks = await all<{ provider_id: number; domain_id: number; status: string }>(
+  const domainLinks = await all<{ provider_id: number; domain_id: number; status: string; last_error: string | null }>(
     db,
-    'SELECT provider_id, domain_id, status FROM provider_domains',
+    'SELECT provider_id, domain_id, status, last_error FROM provider_domains',
   );
   const usageByProvider = new Map<number, { remaining: number | null; dailyLimit: number | null; monthlyLimit: number | null }>();
   for (const p of providers) {
@@ -746,9 +746,9 @@ export async function sendLimitsSummary(env: Env, user: SessionUser) {
     const blockers: string[] = [];
     if (!box.can_send) blockers.push('Read-only mailbox: administrator has disabled sending from this address.');
     if (box.domain_status !== 'active') blockers.push(`${box.domain_name} is disabled in domain settings.`);
-    if (!rawProviders.length) blockers.push('No sending API provider connected yet.');
+    if (!rawProviders.length) blockers.push('No sending API provider connected yet (add one in OpenInbox controls -> APIs & Rotation).');
     else if (!providers.length && unreadableProviders.length > 0) {
-      blockers.push(`Stored API credentials (${unreadableProviders.join(', ')}) cannot be decrypted with the current ENCRYPTION_KEY. Replace the API key in OpenInbox Admin.`);
+      blockers.push(`Stored API credentials (${unreadableProviders.join(', ')}) cannot be decrypted with the current ENCRYPTION_KEY. Replace the API key or click Reset unreadable secrets in OpenInbox controls.`);
     }
 
     const usable = providers.filter((p) => {
@@ -756,7 +756,13 @@ export async function sendLimitsSummary(env: Env, user: SessionUser) {
       return domainLinks.some((l) => l.provider_id === p.id && l.domain_id === box.domain_id && l.status === 'verified');
     });
     if (providers.length > 0 && usable.length === 0) {
-      blockers.push(`${box.domain_name} is not verified with an active sending provider.`);
+      const boxLinks = domainLinks.filter((l) => providers.some((p) => p.id === l.provider_id) && l.domain_id === box.domain_id);
+      const linkError = boxLinks.find((l) => l.last_error)?.last_error;
+      blockers.push(
+        linkError
+          ? `${box.domain_name} is not verified with an active sending provider (${linkError}). Verify it in OpenInbox controls -> APIs & Rotation.`
+          : `${box.domain_name} is not verified with an active sending provider yet. Click Setup & verify (or Mark verified for restricted keys) in OpenInbox controls -> APIs & Rotation.`,
+      );
     }
 
     const withRoom = usable.filter((p) => {

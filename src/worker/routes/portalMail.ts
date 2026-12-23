@@ -285,7 +285,7 @@ portalMail.post('/uploads', async (c) => {
       store = await r2Store(c.env, settings);
     } catch (err) {
       if (isEncryptionKeyError(err)) {
-        throw new HttpError(409, 'encryption_key_mismatch', 'Stored R2 credentials cannot be decrypted with the current ENCRYPTION_KEY. Re-save R2 credentials in OpenInbox Admin > Settings.');
+        throw new HttpError(409, 'encryption_key_mismatch', 'Stored R2 credentials cannot be decrypted with the current ENCRYPTION_KEY. Replace R2 keys or switch to Text-only in OpenInbox controls -> Settings.');
       }
       throw err;
     }

@@ -116,6 +116,7 @@ export const providerPatchSchema = z.object({
 });
 
 export const r2Schema = z.object({
+  accountId: z.string().trim().min(10).max(64).optional(),
   bucket: z.string().trim().min(3).max(63).regex(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/, 'Bucket names use lowercase letters, digits and dashes.'),
   accessKeyId: z.string().trim().min(10).max(200),
   secretAccessKey: z.string().trim().min(10).max(200),
